@@ -482,11 +482,18 @@ class ParallelCoordinator {
     // screenshots). If no canvas appears, reload + retry: the bundle host often
     // succeeds on a second load. Three attempts total (initial + 2 reloads);
     // the old loop only reloaded once ("retry 1/2" — retry 2/2 was a no-op).
-    for (let renderAttempt = 0; renderAttempt < 3; renderAttempt++) {
+    // Two attempts (initial + 1 reload), not three (2026-11-28): with the
+    // login-form render signal above, the wait returns true the moment the app
+    // redirects to MS login, so the reload is only a backstop for a flaky bundle
+    // host. A third attempt never helped (0 mounts in 9840s of logs) and each
+    // reload ABORTS the in-flight multi-MB Flutter bundle (net::ERR_ABORTED),
+    // restarting the download from zero — the acknowledged root cause of the
+    // flutterBootstrap=true / bodyLen=1478 / never-mounts state.
+    for (let renderAttempt = 0; renderAttempt < 2; renderAttempt++) {
       try {
         if (await this._waitForFlutterRender(worker.page, id, 120000)) break;
-        if (renderAttempt < 2) {
-          log(`[WORKER-${id}] Vision login: canvas not rendered after 120s — reloading page (retry ${renderAttempt + 1}/2)`, 'WARN', 'parallel');
+        if (renderAttempt < 1) {
+          log(`[WORKER-${id}] Vision login: canvas not rendered after 120s — reloading page (retry ${renderAttempt + 1}/1)`, 'WARN', 'parallel');
           try { await worker.page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 }); } catch {}
         }
       } catch {}
@@ -529,12 +536,18 @@ class ParallelCoordinator {
             return (fv && gp) || bodyLen > 3000;
           });
         } catch {}
-        if (!mounted) {
-          log(`[WORKER-${id}] Vision login: VLM saw ${cards.length} cards but Flutter app not mounted (blank page) — hallucination; retrying login cycle`, 'WARN', 'parallel');
-          return false;
+        if (mounted) {
+          log(`[WORKER-${id}] Vision login: assignments page reached (${cards.length} module cards) — logged in`, 'INFO', 'parallel');
+          return true;
         }
-        log(`[WORKER-${id}] Vision login: assignments page reached (${cards.length} module cards) — logged in`, 'INFO', 'parallel');
-        return true;
+        // Fall through (2026-11-28): the page is NOT a mounted Flutter app, but
+        // it may be a login form (MS email/password) or the MathU landing. The
+        // old `return false` here stranded the bot in a hallucination → "Login
+        // failed — retrying in 30s" loop for 9840s without EVER trying to click
+        // sign-in or type credentials. Fall through to the sign-in / email /
+        // password / KMSI checks below; if none match, the existing "no
+        // recognizable login state" break at the bottom handles it.
+        log(`[WORKER-${id}] Vision login: VLM saw ${cards.length} cards but Flutter app not mounted (blank page) — hallucination; falling through to sign-in/email/password checks`, 'WARN', 'parallel');
       }
 
       // MathU landing: "Sign in with Microsoft" button.
@@ -1281,18 +1294,30 @@ class ParallelCoordinator {
               fltGlassChildren = fltGlass.childElementCount || 0;
             }
           } catch {}
-          let cards = 0, hasPassword = false;
+          let cards = 0, hasPassword = false, hasEmail = false;
           try {
             if (typeof document.querySelectorAll === 'function') {
               cards = document.querySelectorAll('[class*="card"], [role="listitem"], .module-card').length;
               hasPassword = document.querySelectorAll('input[type="password"]').length > 0;
+              // Login-form detection (2026-11-28): the MathU Flutter app redirects
+              // unauthenticated sessions to Microsoft login (login.microsoftonline).
+              // The redirect ABORTS the in-flight Flutter bundle (net::ERR_ABORTED,
+              // same-origin flutter-script in the logs) so the app NEVER mounts —
+              // but the MS login page is a plain HTML form ready immediately.
+              // Treating a login form (password OR email input) as a render signal
+              // lets the render wait return true the moment the redirect lands, so
+              // the vision steps type credentials instead of polling 120s for a
+              // <flutter-view> that will never appear on the login page. This is
+              // the root fix for the 9840s "logging_in / 0 modules completed" loop.
+              hasEmail = document.querySelectorAll('input[type="email"], input[name="loginfmt"], input[name*="email" i], input[autocomplete*="email" i]').length > 0;
             }
           } catch {}
-          return { canvas: canvasState, flutterView, fltGlassPresent: !!fltGlass, fltGlassSized, fltGlassChildren, fltPlatformView: !!document.querySelector('flt-platform-view'), cards, hasPassword };
+          return { canvas: canvasState, flutterView, fltGlassPresent: !!fltGlass, fltGlassSized, fltGlassChildren, fltPlatformView: !!document.querySelector('flt-platform-view'), cards, hasPassword, hasEmail };
         });
         const canvasState = (result && typeof result === 'object') ? result.canvas : result;
         const cards = (result && typeof result === 'object' && typeof result.cards === 'number') ? result.cards : 0;
         const hasPassword = (result && typeof result === 'object' && typeof result.hasPassword === 'boolean') ? result.hasPassword : false;
+        const hasEmail = (result && typeof result === 'object' && typeof result.hasEmail === 'boolean') ? result.hasEmail : false;
         // htmlRendered = Flutter HTML renderer mounted (<flutter-view> + <flt-glass-pane>
         // present) OR a platform view (the sign-in button's <flt-platform-view>) present.
         // NOTE: flt-glass-pane's getBoundingClientRect + childElementCount are UNRELIABLE
@@ -1305,9 +1330,9 @@ class ParallelCoordinator {
         else if (canvasState === 'zero' && !htmlRendered) polls.zero++;
         if (htmlRendered) polls.htmlRendered++;
         if (cards > polls.cardsMax) polls.cardsMax = cards;
-        if (canvasState === 'nonzero' || htmlRendered || (cards >= 1 && !hasPassword)) {
+        if (canvasState === 'nonzero' || htmlRendered || (cards >= 1 && !hasPassword) || hasPassword || hasEmail) {
           reportPolls();
-          const sig = canvasState === 'nonzero' ? `canvas=${canvasState}` : (htmlRendered ? 'flt-glass-pane(html-renderer)' : `cards=${cards}`);
+          const sig = canvasState === 'nonzero' ? `canvas=${canvasState}` : (htmlRendered ? 'flt-glass-pane(html-renderer)' : (hasPassword ? 'login-form(password)' : (hasEmail ? 'login-form(email)' : `cards=${cards}`)));
           log(`[WORKER-${workerId}] Render signal detected (${sig}) after ${Math.round((Date.now() - startTime) / 1000)}s; render readiness unverified`, 'INFO', 'parallel');
           return true;
         }
