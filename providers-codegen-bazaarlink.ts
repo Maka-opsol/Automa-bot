@@ -12,6 +12,14 @@ function getCONFIG(): Record<string, any> { return _deps.config || require('./ge
 
 const OpenAI = require('openai').default || require('openai');
 const { parseCodegenResponse } = require('./providers-codegen-mistral');
+// Module-level logger (2026-11-28 fix): previously `log` was only declared
+// inside a try-block (line ~111), so it was NOT in scope at line ~93 (the
+// 429/daily-limit catch path). When BazaarLink returned a 429, that catch
+// block hit `log(...)` → ReferenceError: log is not defined, which propagated
+// up and masked the real "daily limit exhausted" state — every BL model call
+// crashed with "log is not defined" instead of reporting the daily limit.
+// Declaring `log` once at module scope fixes every function in this file.
+const { log } = require('./logger');
 
 // ─── Rate Limiter (delegates to bazaarlink-rate-limiter.ts) ──────
 let _limiter: any = null;
@@ -108,7 +116,6 @@ async function callBazaarLinkCodeGenWithModel(prompt: any, signal: any, modelSlu
 
   // Debug log: first 200 chars of raw response (helps diagnose parse failures)
   try {
-    const { log } = require('./logger');
     log(`BL/${modelSlug} raw response (${content.length} chars): ${content.substring(0, 200).replace(/\n/g, ' ')}`, 'DEBUG', 'bl-raw');
   } catch {}
 
