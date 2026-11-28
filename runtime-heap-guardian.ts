@@ -159,6 +159,41 @@ async function attemptMemoryRecovery(options?: { preserveBrowser?: boolean }): P
   return afterMB < thresholds.softMB;
 }
 
+let _lastLowMemWarnTs = 0;
+/**
+ * Warn the self-heal when memory stays above the soft threshold after the
+ * graduated shed (2026-11-28). Fire-and-forget a runtime heal + a 3-Ollama
+ * discussion so the models can identify what's consuming memory and propose a
+ * fix BEFORE the hard threshold exits(137). 5-min cooldown so it doesn't
+ * re-fire every 5s poll. Never throws — the guardian must not block on this.
+ */
+async function _maybeWarnSelfHealLowMemory(snapshot: string): Promise<void> {
+  if (Date.now() - _lastLowMemWarnTs < 300000) return; // 5-min cooldown
+  _lastLowMemWarnTs = Date.now();
+  try {
+    log('Low memory — warning self-heal (runtime heal + 3-Ollama discussion)', 'WARN');
+    // Grant full power for a deeper heal (only effective in memory_protection/
+    // minimum mode — in full_power this is a no-op).
+    try { require('./memory-mode').beginSelfHealSession?.('low_memory_soft_threshold'); } catch { /* optional */ }
+    // Lightweight runtime heal (7 avenues, no code patches, no circuit breaker).
+    try { require('./self-heal').performRuntimeHeal?.(); } catch { /* optional */ }
+    // 3-Ollama discussion: identify what's consuming memory + propose a fix.
+    try {
+      const discussion = require('./self-heal-ollama-discussion');
+      if (discussion?.runOllamaDiscussion) {
+        const verdict = await discussion.runOllamaDiscussion({
+          problem: 'Low memory — the soft threshold was hit and the graduated shed (cache clear + page reload + GC) did not recover below the threshold. The bot is at risk of hitting the hard threshold and exiting (code 137). Identify what is most likely consuming memory (browser contexts? Flutter CanvasKit compile spike? retained screenshots? a leak?) and propose ONE concrete runtime action to reduce memory without losing the active session.',
+          memorySnapshot: snapshot,
+          uptimeSeconds: typeof process.uptime === 'function' ? process.uptime() : 0,
+        });
+        // Feed the verdict into the self-heal error buffer so the code-patch
+        // tribunal (performSelfHeal) sees the diagnosis if it runs next.
+        try { require('./self-heal').pushSelfHealError?.('low_memory_discussion: ' + verdict.summary, 'runtime-heap-guardian'); } catch { /* optional */ }
+      }
+    } catch { /* discussion optional — never block the guardian */ }
+  } catch { /* best-effort — never throw from the warn */ }
+}
+
 /**
  * Push tombstone checkpoint before dying (if tombstone module available).
  */
@@ -276,6 +311,10 @@ async function checkMemory(options?: { preserveBrowser?: boolean }): Promise<boo
     const recovered = await attemptMemoryRecovery({ preserveBrowser });
     if (!recovered) {
       log('Memory still above soft threshold after recovery. Continuing with reduced operations.', 'WARN');
+      // Warn the self-heal (2026-11-28): fire-and-forget a runtime heal + a
+      // 3-Ollama discussion so the models can identify what's consuming memory
+      // and propose a fix BEFORE the hard threshold exits(137). Cooldown inside.
+      _maybeWarnSelfHealLowMemory(getMemorySnapshot()).catch(() => {});
     } else {
       log('Memory recovered below soft threshold.', 'INFO');
       _softTriggered = false;
