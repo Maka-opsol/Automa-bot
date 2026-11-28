@@ -68,6 +68,64 @@ const isParallelMode = workerCount > 1;
 
 log(`[PARALLEL-ENTRY] Parallel mode: ${isParallelMode ? `ENABLED (${workerCount} workers)` : 'DISABLED (single browser)'}`, 'INFO', 'parallel-entry');
 
+// ═══════════════════════════════════════════════════════════════════════
+// Bootstrap-failure self-heal handler (2026-11-28 parity + enhancement).
+//
+// Single-cycle mode (render-free-plan.ts:1354) runs the bootstrap-calibration
+// gate before startDaemon(); parallel mode skipped it entirely, so a broken
+// bootstrap (Ollama down, browser won't launch, navigation blocked, stuck on
+// a login form) was only discovered an hour later via the per-worker
+// E_ZERO_PROGRESS trigger — and ONLY if a worker actually claimed a module.
+// If the bootstrap itself failed, no worker ever spun up, so nothing fired.
+//
+// This handler fires the moment the bootstrap reports failure: push the error
+// context to the self-heal tribunal, run the fast-pass runtime heal, kick off
+// the full code-patch tribunal + an Ollama diagnosis discussion in the
+// background. The bot starts fixing itself NOW, not after a 60-min stall.
+// ═══════════════════════════════════════════════════════════════════════
+async function _handleBootstrapFailure(reason: string, iterations: number, awaitHeal: boolean = false): Promise<void> {
+  log(`[PARALLEL-ENTRY] Bootstrap failed (reason=${reason}, iter=${iterations}) — firing immediate self-heal (do NOT wait for the 60-min progress stall)`, 'WARN', 'parallel-entry');
+  // Feed the failure context to the self-heal tribunal so the code-patch path
+  // has the diagnostic signal.
+  try {
+    require('./self-heal').pushSelfHealError?.(
+      `bootstrap_failed: reason=${reason}, iterations=${iterations} — the Ollama-only calibration gate (browser→screenshot→action loop) did not reach the assignment page. Diagnose: Ollama down on :11434? vision model not pulled? browser launch failed? target URL blocked? stuck on a login form?`,
+      'parallel-entry',
+    );
+  } catch { /* self-heal optional */ }
+  // Fast-pass runtime heal (cache flush, gc). Await on the strict path so the
+  // diagnosis is captured before exit; fire-and-forget on non-strict so the
+  // coordinator starts without delay.
+  try {
+    const sh = require('./self-heal');
+    if (sh?.performRuntimeHeal) {
+      const p = sh.performRuntimeHeal();
+      if (awaitHeal) await p.catch(() => {});
+    }
+  } catch { /* runtime heal optional */ }
+  // Full code-patch tribunal — always fire-and-forget (heavy + async). The
+  // cloud providers may still work even if Ollama doesn't, so don't block start().
+  try {
+    const sh = require('./self-heal');
+    if (sh?.performSelfHeal) {
+      Promise.resolve(sh.performSelfHeal.call(sh, { skipRuntimeHeal: true, autoApply: true }))
+        .catch((e: any) => log(`[PARALLEL-ENTRY] Bootstrap self-heal error: ${e?.message || e}`, 'ERROR', 'parallel-entry'));
+    }
+  } catch { /* self-heal optional */ }
+  // Best-effort Ollama diagnosis discussion. Won't work if Ollama IS the break,
+  // but covers the browser/nav/login cases — harmless if it fails.
+  try {
+    const discussion = require('./self-heal-ollama-discussion');
+    if (discussion?.runOllamaDiscussion) {
+      discussion.runOllamaDiscussion({
+        problem: `Bootstrap calibration failed (reason=${reason}, iterations=${iterations}). The Ollama-only navigation loop could not reach the assignment page. Identify the root cause (Ollama not running? vision model not pulled? browser launch failed? target URL blocked? login form not handled? stuck on a repeat?) and propose ONE concrete runtime action to recover so the daemon can take over.`,
+      })
+        .then((v: any) => { try { require('./self-heal').pushSelfHealError?.('bootstrap_discussion: ' + (v?.summary || JSON.stringify(v)), 'parallel-entry'); } catch {} })
+        .catch(() => { /* discussion optional */ });
+    }
+  } catch { /* discussion module optional */ }
+}
+
 if (!isParallelMode) {
   // Fall back to normal mode
   log('[PARALLEL-ENTRY] PARALLEL_WORKERS=1 — falling back to normal mode (render-free-plan.ts)', 'INFO', 'parallel-entry');
@@ -212,6 +270,44 @@ if (!isParallelMode) {
         economyQuotaRations: container.get('economyQuotaRations', { required: false }),
         authCaptchaLoopGuard: container.get('authCaptchaLoopGuard', { required: false }),
       });
+
+      // ═══════════════════════════════════════════════════════════════════════
+      // BOOTSTRAP CALIBRATION GATE (2026-11-28 parity with render-free-plan.ts:1354)
+      // Before the coordinator spins up N workers (each engaging cloud
+      // providers), prove the basic algorithm works: browser → screenshot →
+      // Ollama → action → reach the assignment page. Single-cycle mode runs
+      // this; parallel mode skipped it, so a broken bootstrap was only seen an
+      // hour later via the progress stall (if at all). Now: on failure, fire
+      // self-heal IMMEDIATELY via _handleBootstrapFailure.
+      // ═══════════════════════════════════════════════════════════════════════
+      const _logger = container.get('logger');
+      const logError = typeof _logger?.logError === 'function'
+        ? _logger.logError.bind(_logger)
+        : ((msg: string, err?: any) => log(msg + (err ? ': ' + (err?.message || err) : ''), 'ERROR', 'parallel-entry'));
+      try {
+        const { runBootstrap } = require('./bootstrap-calibration');
+        const bootstrapResult = await runBootstrap({ container, log, logError });
+        if (!bootstrapResult.success) {
+          // Strict-mode failure (BOOTSTRAP_STRICT=1) — calibration did not pass.
+          // Fire self-heal (awaited, so the diagnosis is captured for the next
+          // restart), then exit so the supervisor restarts cleanly.
+          await _handleBootstrapFailure(bootstrapResult.reason || 'strict_failure', bootstrapResult.iterations, true);
+          log(`[PARALLEL-ENTRY] Bootstrap STRICT failure (${bootstrapResult.reason}) — exiting for supervisor restart`, 'ERROR', 'parallel-entry');
+          process.exit(1);
+        }
+        if (bootstrapResult.skipped) {
+          // Non-strict failure or disabled — calibration didn't pass but we
+          // proceed. Fire self-heal immediately (fire-and-forget — don't block
+          // start()) so the bot starts diagnosing NOW, not in an hour.
+          log(`[PARALLEL-ENTRY] Bootstrap skipped/non-passing (reason=${bootstrapResult.reason}) — proceeding to coordinator + firing immediate self-heal`, 'WARN', 'parallel-entry');
+          _handleBootstrapFailure(bootstrapResult.reason || 'skipped', bootstrapResult.iterations, false);
+        } else {
+          log(`[PARALLEL-ENTRY] Bootstrap calibration passed (${bootstrapResult.iterations} iter) — starting coordinator`, 'INFO', 'parallel-entry');
+        }
+      } catch (bootstrapErr: any) {
+        log(`[PARALLEL-ENTRY] Bootstrap threw — proceeding + firing immediate self-heal (non-fatal): ${bootstrapErr?.message || bootstrapErr}`, 'WARN', 'parallel-entry');
+        _handleBootstrapFailure('threw', 0, false);
+      }
 
       log('[PARALLEL-ENTRY] Starting parallel coordinator...', 'INFO', 'parallel-entry');
       await parallelMod.start();
