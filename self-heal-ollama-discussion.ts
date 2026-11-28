@@ -1,7 +1,5 @@
-'use strict';
-
 // self-heal-ollama-discussion.ts
-// Three-Ollama discussion segment for self-heal diagnosis.
+// Multi-model discussion segment for self-heal diagnosis (Ollama + codegen + general).
 //
 // When the bot hits a stuck state (login-stagnation, low-memory, repeated
 // failure), this module asks 3 Ollama instances to INDEPENDENTLY analyze the
@@ -22,9 +20,15 @@
 // vote (so the dashboard shows the full discussion), and returns a structured
 // verdict. Defensive end-to-end: Ollama-down -> empty votes -> "no quorum"
 // verdict (the caller proceeds with the existing self-heal). Never blocks the
-// worker loop — each call has a 60s timeout and the caller fire-and-forgets.
+// worker loop — the caller fire-and-forgets, so a slow call never blocks.
 
-const CALL_TIMEOUT_MS = 60000;
+// 0 = never time out (default, 2026-11-28). The discussion diagnoses bootstrap/
+// stall failures, which often happen precisely because Ollama is slow (vision
+// model load + inference can take 60-120s). The prior 60s cap aborted the
+// diagnosis mid-inference — the same failure mode it was meant to diagnose.
+// 0 lets each call wait however long the model takes. Set
+// OLLAMA_DISCUSSION_TIMEOUT_MS to a nonzero ms to re-enable a hard cap.
+const CALL_TIMEOUT_MS = parseInt(process.env.OLLAMA_DISCUSSION_TIMEOUT_MS || '0', 10);
 
 let _log: any = null;
 export function _injectDependencies(deps: any) {
@@ -174,53 +178,150 @@ function _aggregate(votes: Vote[], problem: string): Verdict {
     risk = valid.map((v) => v.risk).filter(Boolean)[0] || '';
     confidence = best.reduce((s, v) => s + v.confidence, 0) / best.length;
   }
+  const total = votes.length;
   const summary = quorum
-    ? '[3-Ollama discussion] rootCause="' + rootCause + '" fix="' + proposedFix + '" risk="' + risk + '" confidence=' + confidence.toFixed(2) + ' (' + valid.length + '/3 agreed)'
-    : '[3-Ollama discussion] NO QUORUM — only ' + valid.length + '/3 instances responded. Votes: ' + votes.map((v) => v.tag + '=' + (v.rawError || 'ok')).join(',');
+    ? '[discussion] rootCause="' + rootCause + '" fix="' + proposedFix + '" risk="' + risk + '" confidence=' + confidence.toFixed(2) + ' (' + valid.length + '/' + total + ' targets agreed)'
+    : '[discussion] NO QUORUM — only ' + valid.length + '/' + total + ' targets responded. Votes: ' + votes.map((v) => v.tag + '=' + (v.rawError || 'ok')).join(',');
   return { problem, rootCause, proposedFix, risk, confidence, votes, summary, quorum };
 }
 
+// Resolve EXTRA discussion targets beyond the 3 Ollama framings: the codegen
+// providers (Mistral/BazaarLink/VoidAI — OpenAI-compatible) + the general/regular
+// providers (Groq/z.ai/Gemini/OpenRouter/etc. via providers-registry). The user
+// wants "remaining regular & codegen models" in the discussion — overkill by
+// design (better safe than sorry). Each target exposes call(prompt) => Promise<string>
+// so runOllamaDiscussion can treat every target uniformly. Best-effort: a missing
+// module / unavailable provider just yields fewer votes, never crashes.
+function _getCFG(): any {
+  try { return require('./get-config'); } catch {}
+  try { return require('./config').CONFIG; } catch {}
+  return {};
+}
+
+async function _resolveExtraTargets(): Promise<Array<{ tag: string; call: (prompt: string) => Promise<string> }>> {
+  const out: Array<{ tag: string; call: (prompt: string) => Promise<string> }> = [];
+
+  // (1) Codegen providers (Mistral/BazaarLink/VoidAI) — OpenAI-compatible, called
+  // via the same callChatCompletionWithRollback the Ollama targets use. Built from
+  // CONFIG.CODE_GEN_PROVIDERS + CODE_GEN_FALLBACK_MODELS, gated on the key being set.
+  try {
+    const cfg = _getCFG();
+    const codegenProviders: any[] = cfg.CODE_GEN_PROVIDERS || [];
+    const fallbackModels: any = cfg.CODE_GEN_FALLBACK_MODELS || {};
+    let callFn: any = null;
+    try { callFn = require('./providers-base').callChatCompletionWithRollback; } catch {}
+    if (callFn) {
+      for (const p of codegenProviders) {
+        const key = process.env[p.envKey] || cfg[p.envKey];
+        const model = fallbackModels[p.name];
+        if (key && model && p.endpoint) {
+          const endpoint = p.endpoint.replace(/\/$/, '') + '/chat/completions';
+          const tag = 'codegen:' + p.name;
+          out.push({
+            tag,
+            call: (prompt: string) => callFn(endpoint, key, model, /*base64Image=*/ null, prompt, 'CodegenDiscussion', {
+              validate: false,
+              maxTokens: 600,
+              temperature: 0.2,
+              responseFormat: { type: 'json_object' },
+            }),
+          });
+        }
+      }
+    }
+  } catch { /* codegen optional */ }
+
+  // (2) General/regular providers via the providers-registry — same call path the
+  // codegen tribunal's _fallbackToGeneralProviders uses (provider.fn with
+  // validate:false -> raw text). Skip Ollama here (already covered by the 3 Ollama
+  // framings) to avoid double-voting. Health filtering is the registry's job.
+  try {
+    const registry = require('./providers-registry');
+    const providers: any[] = await registry.getAvailableProviders();
+    for (const provider of providers) {
+      if (!provider?.fn) continue;
+      if (String(provider.name).toLowerCase() === 'ollama') continue; // dedupe
+      const tag = 'general:' + provider.name;
+      out.push({
+        tag,
+        call: (prompt: string) => provider.fn(/*image=*/ null, prompt, /*signal=*/ undefined, { validate: false }),
+      });
+    }
+  } catch { /* registry optional */ }
+
+  return out;
+}
+
 /**
- * Run the 3-Ollama discussion. Returns a structured verdict. Always resolves
- * (never throws) — callers can fire-and-forget or await.
+ * Run the multi-model discussion. Returns a structured verdict. Always resolves
+ * (never throws) — callers can fire-and-forget or await. Consults the 3 Ollama
+ * framings PLUS the codegen + general providers resolved by _resolveExtraTargets;
+ * a failed/empty vote from any target just lowers the vote count.
  */
 export async function runOllamaDiscussion(ctx: any): Promise<Verdict> {
-  const targets = _resolveTargets();
+  const ollamaTargets = _resolveTargets();
   const prompt = _buildPrompt(ctx);
-  log('Discussion started: ' + ctx.problem + ' (' + targets.length + ' targets: ' + targets.map((t) => t.tag + '@' + t.model).join(',') + ')', 'WARN');
+  const extraTargets = await _resolveExtraTargets();
+  const totalTargets = ollamaTargets.length + extraTargets.length;
+  log('Discussion started: ' + ctx.problem + ' (' + totalTargets + ' targets: ' + [...ollamaTargets.map((t) => t.tag + '@' + t.model), ...extraTargets.map((t) => t.tag)].join(',') + ')', 'WARN');
 
   let callFn: any = null;
   try { callFn = require('./providers-base').callChatCompletionWithRollback; } catch { callFn = null; }
-  if (!callFn) {
-    log('providers-base.callChatCompletionWithRollback unavailable — discussion aborted', 'ERROR');
-    return _aggregate(targets.map((t) => ({ tag: t.tag, rootCause: '', proposedFix: '', risk: '', confidence: 0, rawError: 'no-call-fn' })), ctx.problem);
+
+  // Build a unified target list where each target exposes call(prompt) => Promise<string>.
+  // Ollama targets use callChatCompletionWithRollback against the OpenAI-compatible
+  // Ollama endpoint; extra targets (codegen + general) carry their own call closures.
+  const unified: Array<{ tag: string; call: (p: string) => Promise<string> }> = [];
+
+  if (callFn) {
+    const apiKey = process.env.OLLAMA_API_KEY || 'ollama';
+    for (const t of ollamaTargets) {
+      const tag = t.tag + '@' + t.model;
+      const endpoint = t.baseUrl.replace(/\/$/, '') + '/v1/chat/completions';
+      unified.push({
+        tag,
+        call: (p: string) => {
+          // Never time out when CALL_TIMEOUT_MS=0 (default): no AbortController,
+          // no setTimeout — the call waits however long the model takes.
+          let signal: any = undefined;
+          let to: any = null;
+          if (CALL_TIMEOUT_MS > 0) {
+            const ctrl = new AbortController();
+            to = setTimeout(() => ctrl.abort(), CALL_TIMEOUT_MS);
+            signal = ctrl.signal;
+          }
+          return callFn(endpoint, apiKey, t.model, /*base64Image=*/ null, p, 'OllamaDiscussion', {
+            signal,
+            temperature: t.temperature,
+            systemMessage: t.system,
+            responseFormat: { type: 'json_object' },
+            maxTokens: 600,
+          }).finally(() => { if (to) clearTimeout(to); });
+        },
+      });
+    }
+  } else {
+    log('providers-base.callChatCompletionWithRollback unavailable — Ollama targets skipped', 'WARN', 'ollama-discussion');
   }
 
-  const apiKey = process.env.OLLAMA_API_KEY || 'ollama';
-  const results: PromiseSettledResult<string>[] = await Promise.allSettled(
-    targets.map((t) => {
-      const endpoint = t.baseUrl.replace(/\/$/, '') + '/v1/chat/completions';
-      const ctrl = new AbortController();
-      const to = setTimeout(() => ctrl.abort(), CALL_TIMEOUT_MS);
-      return callFn(endpoint, apiKey, t.model, /*base64Image=*/ null, prompt, 'OllamaDiscussion', {
-        signal: ctrl.signal,
-        temperature: t.temperature,
-        systemMessage: t.system,
-        responseFormat: { type: 'json_object' },
-        maxTokens: 600,
-      }).finally(() => clearTimeout(to));
-    })
-  );
+  for (const t of extraTargets) unified.push({ tag: t.tag, call: t.call });
+
+  if (unified.length === 0) {
+    log('No discussion targets available (Ollama + general + codegen all empty)', 'ERROR', 'ollama-discussion');
+    return _aggregate([], ctx.problem);
+  }
+
+  const results: PromiseSettledResult<string>[] = await Promise.allSettled(unified.map((t) => t.call(prompt)));
 
   const votes: Vote[] = results.map((r, i) => {
     if (r.status === 'fulfilled' && typeof r.value === 'string' && r.value.trim()) {
-      const v = _parseVote(r.value, targets[i].tag);
-      log('  [' + targets[i].tag + '] rootCause=' + v.rootCause.slice(0, 80) + ' fix=' + v.proposedFix.slice(0, 80) + ' conf=' + v.confidence, 'INFO');
+      const v = _parseVote(r.value, unified[i].tag);
+      log('  [' + unified[i].tag + '] rootCause=' + v.rootCause.slice(0, 80) + ' fix=' + v.proposedFix.slice(0, 80) + ' conf=' + v.confidence, 'INFO');
       return v;
     }
     const reason = r.status === 'rejected' ? String((r as any).reason?.message || (r as any).reason || '').slice(0, 120) : 'empty';
-    log('  [' + targets[i].tag + '] FAILED: ' + reason, 'WARN');
-    return { tag: targets[i].tag, rootCause: '', proposedFix: '', risk: '', confidence: 0, rawError: reason };
+    log('  [' + unified[i].tag + '] FAILED: ' + reason, 'WARN');
+    return { tag: unified[i].tag, rootCause: '', proposedFix: '', risk: '', confidence: 0, rawError: reason };
   });
 
   const verdict = _aggregate(votes, ctx.problem);
