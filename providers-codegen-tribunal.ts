@@ -702,8 +702,18 @@ async function _fallbackToGeneralProviders(prompt: string, signal: any): Promise
       let recovered: any[] | null = null;
       if (isContextLen) {
         let truncated = prompt;
+        // llava:7b has a 4096-token context (~5-6k chars incl. system + response).
+        // Plain halving from a 50k-char codegen prompt never gets under that budget
+        // (25k → 12.5k → 6.25k — all still too big), so every retry hit the same
+        // HTTP 400. Cap the FIRST retry hard at 3000 chars (definitely fits), then
+        // halve on subsequent retries. A truncated prompt lacks full code context
+        // so fixes may be weak, but this stops the context-length crash and lets
+        // Ollama actually serve as the last-resort codegen fallback.
+        const CTX_CHAR_BUDGET = 3000;
         for (let att = 1; att <= 3 && !recovered; att++) {
-          truncated = truncated.slice(0, Math.max(800, Math.floor(truncated.length / 2)));
+          truncated = (att === 1)
+            ? truncated.slice(0, CTX_CHAR_BUDGET)
+            : truncated.slice(0, Math.max(400, Math.floor(truncated.length / 2)));
           if (signal?.aborted) break;
           try {
             const rt = await provider.fn(null, truncated, signal, { validate: false });
