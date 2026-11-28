@@ -221,6 +221,13 @@ jobs:
           DEEPINFRA_API_KEY: ${{ secrets.DEEPINFRA_API_KEY || vars.DEEPINFRA_API_KEY }}
           CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY || vars.CEREBRAS_API_KEY }}
           BRAIN_API_KEY: ${{ secrets.BRAIN_API_KEY || vars.BRAIN_API_KEY }}
+          # Codegen providers (2026-11-28): BazaarLink/VoidAI/Mistral-Code keys
+          # were set as secrets but NOT mapped here, so CONFIG.BAZAARLINK_API_KEY
+          # (etc.) was falsy inside the bot → "No codegen providers available" +
+          # 0 models in the tribunal. Map them so the codegen tribunal can use them.
+          BAZAARLINK_API_KEY: ${{ secrets.BAZAARLINK_API_KEY || vars.BAZAARLINK_API_KEY }}
+          VOIDAI_API_KEY: ${{ secrets.VOIDAI_API_KEY || vars.VOIDAI_API_KEY }}
+          MISTRAL_CODE_API_KEY: ${{ secrets.MISTRAL_CODE_API_KEY || vars.MISTRAL_CODE_API_KEY }}
           # Cloudflare (Workers AI) — uses CF_ACCOUNT_ID + CF_API_KEY
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID || vars.CF_ACCOUNT_ID }}
           CF_API_KEY: ${{ secrets.CF_API_KEY || vars.CF_API_KEY }}
@@ -307,6 +314,7 @@ jobs:
           for key in MICROSOFT_EMAIL MICROSOFT_PASSWORD TURSO_DATABASE_URL TURSO_AUTH_TOKEN \
                      GROQ_API_KEY ZAI_API_KEY AGNES_API_KEY NVIDIA_API_KEY GEMINI_API_KEY \
                      OPENROUTER_API_KEY CEREBRAS_API_KEY DEEPINFRA_API_KEY BRAIN_API_KEY \
+                     BAZAARLINK_API_KEY VOIDAI_API_KEY MISTRAL_CODE_API_KEY \
                      CF_API_KEY CF_ACCOUNT_ID CLOUDINARY_CLOUD_NAME CLOUDINARY_API_KEY \
                      CLOUDINARY_API_SECRET PAT_TOKEN; do
             val="${!key}"
