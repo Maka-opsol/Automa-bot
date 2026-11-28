@@ -126,6 +126,54 @@ if (!isParallelMode) {
       // Start self-heal v2
       try { startSelfHealV2Subsystems(); } catch (e: any) { log(`Self-heal start failed: ${e.message}`, 'WARN', 'parallel-entry'); }
 
+      // ─── Memory monitoring (2026-11-28) ───────────────────────────────
+      // parallel-entry.ts is the actual entry point on GitHub Actions
+      // (run-bot.sh picks it when PARALLEL_WORKERS>1, and the workflow sets
+      // PARALLEL_WORKERS=3). Unlike render-free-plan.ts (the single-cycle
+      // fallback), it had NO memory monitor + never started the heap guardian's
+      // 5s interval — so on GHA a fast memory spike (Flutter CanvasKit compile)
+      // could OOM the 384MB V8 heap before any check fired, SIGKILLing the
+      // process silently. Start the guardian explicitly + add a 60s mode-aware
+      // backstop (mirrors render-free-plan.ts + the hf-spaces.ts rewrite). On
+      // GHA, process.exit is NOT overridden (the runner is ephemeral — a clean
+      // exit lets the workflow restart with the boot-time self-heal-oom-trigger),
+      // so the hard-threshold exit(137) works without the _originalExit shim.
+      try { container.get('runtimeHeapGuardian', { required: false })?.start?.(); } catch (e: any) { log(`Heap guardian start failed: ${e.message}`, 'WARN', 'parallel-entry'); }
+      let _memWarnStreak = 0;
+      setInterval(() => {
+        const mem = process.memoryUsage();
+        const used = mem.heapUsed / 1024 / 1024;
+        let thresholds: any = null;
+        try { thresholds = require('./memory-mode').getThresholds?.(); } catch {}
+        const restartMB = (thresholds && (thresholds.restartHeapMB || thresholds.restartMB)) || 320;
+        const warnMB = (thresholds && (thresholds.warnHeapMB || thresholds.warnMB)) || 280;
+        const shedAndGc = (reason: string, maxLevel: number) => {
+          try {
+            const memoryMode = require('./memory-mode');
+            const preserveBrowser = typeof memoryMode.isMidQuiz === 'function' ? (memoryMode.isMidQuiz() ?? false) : false;
+            if (memoryMode.shedMemory) memoryMode.shedMemory(reason, { preserveBrowser, maxLevel }).catch(() => {});
+          } catch { /* best-effort */ }
+          if (global.gc) { try { global.gc(); } catch { /* ignore */ } }
+        };
+        if (used > restartMB) {
+          if (global.gc) { try { global.gc(); } catch { /* ignore */ } }
+          const afterGC = process.memoryUsage().heapUsed / 1024 / 1024;
+          if (afterGC < warnMB) { _memWarnStreak = 0; return; }
+          log(`[PARALLEL-ENTRY] Memory critical: ${used.toFixed(0)}MB (threshold ${restartMB}MB) — graduated shed (L0-L2, browser-preserving)`, 'WARN', 'parallel-entry');
+          shedAndGc('parallel-entry-critical', 2);
+          _memWarnStreak = 0;
+        } else if (used > warnMB) {
+          _memWarnStreak++;
+          if (_memWarnStreak >= 3) {
+            log(`[PARALLEL-ENTRY] Memory warning persistent (${_memWarnStreak}): ${used.toFixed(0)}MB — graduated shed (L0-L1)`, 'WARN', 'parallel-entry');
+            shedAndGc('parallel-entry-warn', 1);
+            _memWarnStreak = 0;
+          }
+        } else {
+          _memWarnStreak = 0;
+        }
+      }, 60000).unref();
+
       // Spawn worker threads (metrics, diary, rewardTracker)
       if (!process.env.RENDER_SERVICE_ID && !process.env.RENDER) {
         log('[PARALLEL-ENTRY] Spawning worker threads...', 'INFO', 'parallel-entry');
@@ -147,6 +195,22 @@ if (!isParallelMode) {
         actionExecutor: container.get('actionExecutor'),
         authGuard: container.get('authGuard'),
         auth: container.get('auth'),
+        // Parity deps (2026-11-28): wire the same safety/stealth modules the
+        // single-cycle mode uses so parallel mode loses no functionality —
+        // flutter-stability + modal-slayer before screenshots, stealth jitter
+        // before clicks, normalcy for human-like behavior, runtime-heap-guardian
+        // for preserveBrowser-aware memory checks. All optional (required:false)
+        // so a missing module degrades gracefully instead of crashing.
+        flutterStability: container.get('flutterStability', { required: false }),
+        flutterModalSlayer: container.get('flutterModalSlayer', { required: false }),
+        stealthOperations: container.get('stealthOperations', { required: false }),
+        normalcy: container.get('normalcy', { required: false }),
+        runtimeHeapGuardian: container.get('runtimeHeapGuardian', { required: false }),
+        // Secondary parity deps (2026-11-28): progress tracking, economy quotas,
+        // captcha loop guard — all optional so a missing module degrades gracefully.
+        progressTracker: container.get('progressTracker', { required: false }),
+        economyQuotaRations: container.get('economyQuotaRations', { required: false }),
+        authCaptchaLoopGuard: container.get('authCaptchaLoopGuard', { required: false }),
       });
 
       log('[PARALLEL-ENTRY] Starting parallel coordinator...', 'INFO', 'parallel-entry');
