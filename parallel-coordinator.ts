@@ -65,6 +65,14 @@ const renderPollReports = new WeakMap<object, number>();
 let _loginStagnationStartTs = 0;
 let _lastLoginStagnationHealTs = 0;
 let _loginStagnationHealRunning = false;
+// Global consecutive login-failure counter (2026-11-28, Gap-B fix). The
+// cycle-manager triggers count consecutiveFailures, but those are incremented
+// ONLY inside the cycle body — the parallel worker loop never fed login
+// failures into them, so self-heal was structurally blind to login-stuck. This
+// counter increments on every login failure across all workers + triggers the
+// self-heal (with the 3-Ollama discussion) after 8 (~2-3 min) — much sooner
+// than the 20-min v12 stagnation backstop below. Reset to 0 on any success.
+let _globalLoginFailures = 0;
 // Worker statuses that mean "actively progressing on a module" — if NO worker
 // is in one of these, the bot is stuck in login/browse/idle/error and making no
 // progress. Covers the all-'logging_in' pattern (the 5h log) AND oscillation
@@ -78,6 +86,61 @@ function getLog(): (msg: string, level?: string, mod?: string) => void {
 function getLogError() { return _deps.logger?.logError || ((msg: string, err: Error) => console.error(msg, err)); }
 function getShipper(): any { try { return require('./dashboard-shipper'); } catch { return null; } }
 
+// Parity helpers (2026-11-28): wire the safety/stealth modules the single-cycle
+// mode uses before every screenshot + click, so parallel mode loses no
+// functionality. Both are no-ops if the dep isn't wired (tests / minimal mode).
+async function _preScreenshot(worker: any, _id: number): Promise<void> {
+  try {
+    if (_deps.flutterStability?.waitForStable) await _deps.flutterStability.waitForStable(worker.page);
+    if (_deps.flutterModalSlayer?.dismissAnyModal) await _deps.flutterModalSlayer.dismissAnyModal(worker.page);
+  } catch (e: any) { getLogError()('pre-screenshot prep failed', e); }
+}
+async function _jitter(base: number, spread: number = 0.4): Promise<void> {
+  try { if (_deps.stealthOperations?.jitterSleep) await _deps.stealthOperations.jitterSleep(base, spread); } catch { /* optional */ }
+}
+
+// Gap-1 parity (2026-11-28): per-worker consecutiveFailures DESPERATE trigger,
+// mirroring cycle-cycle-manager.ts:4957-4962 + _isDesperatelyBroken. The cycle
+// body counts consecutiveFailures + fires performSelfHeal({skipRuntimeHeal})
+// when it crosses SELF_HEAL_FAILURE_THRESHOLD; the parallel worker loop never
+// did, so a single worker stuck on a broken module (bad selector, dead
+// provider) looped forever — only the 20-min all-workers-stuck backstop caught
+// it, and only when EVERY worker was failing. This fires per-worker after ~5
+// consecutive failures. Shares the _lastLoginStagnationHealTs cooldown guard so
+// the desperate heal, the login-stuck heal, and the v12 stagnation heal don't
+// stack. Auto-apply (no ACCEPT_ANY_FIX toggle needed).
+let _parallelDesperateHealRunning = false;
+function _maybeFireDesperateHeal(worker: any, id: number, reason: string): void {
+  worker.consecutiveFailures = (worker.consecutiveFailures || 0) + 1;
+  const log = getLog();
+  try { require('./self-heal').pushSelfHealError?.(`parallel_worker_${id}: ${reason} (consecutiveFailures=${worker.consecutiveFailures})`, 'parallel-coordinator'); } catch {}
+  const threshold = (getCONFIG().SELF_HEAL_FAILURE_THRESHOLD) || 5;
+  if (worker.consecutiveFailures >= threshold && !_parallelDesperateHealRunning
+      && Date.now() - _lastLoginStagnationHealTs >= 300000 /* 5-min cooldown */) {
+    _parallelDesperateHealRunning = true;
+    _lastLoginStagnationHealTs = Date.now();
+    log(`[PARALLEL] Worker ${id} hit ${worker.consecutiveFailures} consecutive failures — triggering DESPERATE self-heal + 3-Ollama discussion (mirror cycle-cycle-manager.ts:4957)`, 'WARN', 'parallel');
+    try {
+      const discussion = require('./self-heal-ollama-discussion');
+      if (discussion?.runOllamaDiscussion) {
+        discussion.runOllamaDiscussion({
+          problem: `Worker ${id} hit ${worker.consecutiveFailures} consecutive module failures (reason: ${reason}). A structural bug (bad selector, broken module card, dead provider) is looping. Identify the root cause and propose ONE concrete runtime action or code fix.`,
+        }).then((v: any) => { try { require('./self-heal').pushSelfHealError?.(`parallel_desperate_discussion: ${v.summary}`, 'parallel-coordinator'); } catch {} })
+          .catch(() => {});
+      }
+    } catch { /* discussion optional */ }
+    try {
+      const selfHealMod = require('./self-heal');
+      const fullHeal = selfHealMod.performSelfHeal;
+      if (typeof fullHeal === 'function') {
+        Promise.resolve(fullHeal.call(selfHealMod, { skipRuntimeHeal: true, autoApply: true }))
+          .catch((e: any) => log(`[PARALLEL] Worker-${id} desperate self-heal error: ${e?.message || e}`, 'ERROR', 'parallel'))
+          .finally(() => { _parallelDesperateHealRunning = false; });
+      } else { _parallelDesperateHealRunning = false; }
+    } catch (e: any) { _parallelDesperateHealRunning = false; log(`[PARALLEL] Worker-${id} desperate self-heal require failed: ${e?.message || e}`, 'ERROR', 'parallel'); }
+  }
+}
+
 interface WorkerState {
   id: number;
   page: any;
@@ -88,7 +151,147 @@ interface WorkerState {
   errors: number;
   lastActivity: number;
   authNetDiag?: any;
+  // Parity counters (2026-11-28): mirror cycle-cycle-manager's per-cycle
+  // consecutiveFailures + blankPageCounter so the parallel worker loop has the
+  // same self-heal escalation paths as single-cycle mode.
+  consecutiveFailures?: number;
+  blankPageCounter?: number;
+  // Secondary parity (2026-11-28): per-worker state for E_ZERO_PROGRESS +
+  // error-rate-spike, mirroring cycle-cycle-manager's inline buffers.
+  claimStartedAt?: number;
+  zeroProgressTriggered?: boolean;
+  recentErrorCodes?: Array<{ code: string; ts: number }>;
 }
+
+// ─── Secondary parity helpers (2026-11-28) ───────────────────────────────
+// Each mirrors a cycle-cycle-manager.ts feature the parallel worker loop
+// skipped. All reuse the shared _parallelDesperateHealRunning mutex +
+// _lastLoginStagnationHealTs cooldown so the heals never stack.
+
+// Gap-6: restart-storm tracker (mirror CMM:1776-1818). survival-restart-guardian
+// tracks OOM-emergency restarts (30min/2); this inline tracker catches the
+// tighter 10min/4 worker-page-relaunch storm that warrants a runtime + code heal.
+const _PARALLEL_RESTART_WINDOW_MS = 10 * 60 * 1000;
+const _PARALLEL_RESTART_SELF_HEAL_THRESHOLD = 4;
+let _parallelRestartTimes: number[] = [];
+function _trackParallelRestart(id: number): void {
+  const log = getLog();
+  const now = Date.now();
+  _parallelRestartTimes.push(now);
+  _parallelRestartTimes = _parallelRestartTimes.filter(t => now - t < _PARALLEL_RESTART_WINDOW_MS);
+  if (_parallelRestartTimes.length >= _PARALLEL_RESTART_SELF_HEAL_THRESHOLD
+      && !_parallelDesperateHealRunning && Date.now() - _lastLoginStagnationHealTs >= 300000) {
+    _lastLoginStagnationHealTs = Date.now();
+    log(`[PARALLEL] Restart storm: ${_parallelRestartTimes.length} worker-page relaunches in 10min — runtime heal + self-heal (mirror cycle-cycle-manager.ts:1782)`, 'WARN', 'parallel');
+    try { require('./self-heal').pushSelfHealError?.(`restart_storm: ${_parallelRestartTimes.length} relaunches in 10min`, 'parallel-coordinator'); } catch {}
+    try {
+      const sh = require('./self-heal');
+      if (sh?.performRuntimeHeal) Promise.resolve(sh.performRuntimeHeal()).catch(() => {});
+      if (sh?.performSelfHeal) {
+        _parallelDesperateHealRunning = true;
+        Promise.resolve(sh.performSelfHeal.call(sh, { skipRuntimeHeal: true, autoApply: true }))
+          .catch((e: any) => log(`[PARALLEL] Restart-storm self-heal error: ${e?.message || e}`, 'ERROR', 'parallel'))
+          .finally(() => { _parallelDesperateHealRunning = false; });
+      }
+    } catch (e: any) { log(`[PARALLEL] Restart-storm heal require failed: ${e?.message || e}`, 'ERROR', 'parallel'); }
+  }
+}
+
+// Gap-5b: error-rate-spike (mirror CMM:568-574 + 4872). >=6 errors in a 2-min
+// window → performRuntimeHeal. Buffer pruned to 20 over 15min (CMM:157-158).
+function _recordParallelError(worker: any, id: number, code: string): void {
+  const log = getLog();
+  worker.recentErrorCodes = worker.recentErrorCodes || [];
+  const now = Date.now();
+  worker.recentErrorCodes.push({ code, ts: now });
+  worker.recentErrorCodes = worker.recentErrorCodes
+    .filter(e => now - e.ts < 15 * 60 * 1000)
+    .slice(-20);
+  const recentInWindow = worker.recentErrorCodes.filter(e => now - e.ts < 2 * 60 * 1000).length;
+  if (recentInWindow >= 6 && !_parallelDesperateHealRunning
+      && Date.now() - _lastLoginStagnationHealTs >= 300000 && getCONFIG().SELF_HEAL_ENABLED) {
+    _lastLoginStagnationHealTs = Date.now();
+    log(`[PARALLEL] Worker ${id} error-rate spike: ${recentInWindow} errors in 2min — runtime heal (mirror cycle-cycle-manager.ts:4872)`, 'WARN', 'parallel');
+    try { require('./self-heal').pushSelfHealError?.(`error_rate_spike: worker ${id}, ${recentInWindow} errors in 2min`, 'parallel-coordinator'); } catch {}
+    try {
+      const sh = require('./self-heal');
+      if (sh?.performRuntimeHeal) {
+        _parallelDesperateHealRunning = true;
+        Promise.resolve(sh.performRuntimeHeal())
+          .then((r: any) => { if (r?.healed) worker.consecutiveFailures = Math.max(0, (worker.consecutiveFailures || 0) - 2); })
+          .catch(() => {})
+          .finally(() => { _parallelDesperateHealRunning = false; });
+      }
+    } catch (e: any) { log(`[PARALLEL] Error-spike heal require failed: ${e?.message || e}`, 'ERROR', 'parallel'); }
+  }
+}
+
+// Gap-7: per-worker E_ZERO_PROGRESS (mirror CMM:4422-4475 + 4561-4620). The
+// cycle-manager's 4 avenues are cycle-scoped; PC's unit is a per-worker module
+// claim, so we port the strongest signal (wall-clock: a claim running >= 60min
+// with no completion). Fires performRuntimeHeal + performSelfHeal.
+function _maybeFireZeroProgress(worker: any, id: number): void {
+  if (worker.zeroProgressTriggered || !worker.claimStartedAt) return;
+  if (Date.now() - worker.claimStartedAt < 60 * 60 * 1000) return; // ZERO_PROGRESS_STUCK_MS=60min
+  try { if (require('./last-resort-mode').shouldBypassGuards()) return; } catch {}
+  if (!getCONFIG().SELF_HEAL_ENABLED) return;
+  if (_parallelDesperateHealRunning || Date.now() - _lastLoginStagnationHealTs < 300000) return;
+  worker.zeroProgressTriggered = true;
+  _lastLoginStagnationHealTs = Date.now();
+  const log = getLog();
+  log(`[PARALLEL] Worker ${id} ZERO PROGRESS: claim running >= 60min with no completion — runtime heal + self-heal (mirror cycle-cycle-manager.ts:4561)`, 'WARN', 'parallel');
+  try { require('./self-heal').pushSelfHealError?.(`zero_progress: worker ${id} stuck on module ${worker.currentModule?.name} for >= 60min`, 'parallel-coordinator'); } catch {}
+  try {
+    const sh = require('./self-heal');
+    if (sh?.performRuntimeHeal) Promise.resolve(sh.performRuntimeHeal()).catch(() => {});
+    if (sh?.performSelfHeal) {
+      _parallelDesperateHealRunning = true;
+      Promise.resolve(sh.performSelfHeal.call(sh, { skipRuntimeHeal: true, autoApply: true }))
+        .catch((e: any) => log(`[PARALLEL] Zero-progress self-heal error: ${e?.message || e}`, 'ERROR', 'parallel'))
+        .finally(() => { _parallelDesperateHealRunning = false; });
+    }
+  } catch (e: any) { log(`[PARALLEL] Zero-progress heal require failed: ${e?.message || e}`, 'ERROR', 'parallel'); }
+}
+
+// Gap-1b: normalcy suggestBehavior loop (mirror CMM:1847-1885). Returns
+// 'end_session' when normalcy says the session should end (caller breaks the
+// worker loop); null otherwise. Best-effort — never crashes the worker.
+async function _applyNormalcySuggestion(worker: any, id: number): Promise<'end_session' | null> {
+  try {
+    const n = _deps.normalcy;
+    if (!n?.suggestBehavior) return null;
+    const s = n.suggestBehavior();
+    if (!s || (s.confidence ?? 0) < 0.7) return null;
+    try { if (require('./last-resort-mode').shouldBypassGuards()) return null; } catch {}
+    const log = getLog();
+    switch (s.kind) {
+      case 'take_break':
+        try { n.startBreak?.(); } catch {}
+        await _sleepCap(s.durationMs || 30000, 60000);
+        return null;
+      case 'end_session':
+        log(`[WORKER-${id}] Normalcy: end_session suggested (${s.reason}) — exiting worker loop`, 'INFO', 'parallel');
+        return 'end_session';
+      case 'idle':
+        await _sleepCap(s.durationMs || 15000, 30000);
+        try { n.endIdle?.(); } catch {}
+        return null;
+      case 'slow_down':
+        await _jitter(s.durationMs || 2000, 0.4);
+        return null;
+      default:
+        return null;
+    }
+  } catch { return null; }
+}
+async function _sleepCap(ms: number, cap: number): Promise<void> {
+  const wait = Math.min(ms, cap);
+  await new Promise(r => setTimeout(r, wait));
+}
+
+// Gap-8 producer: consecutive zero-module iterations → requestLastResort
+// (mirror CMM:4741-4745). Global across workers — reset on any module completion.
+let _consecutiveZeroModuleCycles = 0;
 
 class ParallelCoordinator {
   private workers: Map<number, WorkerState> = new Map();
@@ -261,16 +464,80 @@ class ParallelCoordinator {
 
     log(`[WORKER-${id}] Loop started`, 'INFO', 'parallel');
 
+    // Gap-6 parity (2026-11-28): proactive restart-storm check at worker start,
+    // mirroring cycle-cycle-manager.ts:1224-1238. If the survival-restart-guardian
+    // sees >=2 unexpected restarts in 30min (OOM-emergency), fire a runtime heal
+    // before this worker starts spinning.
+    try {
+      const rStatus = require('./survival-restart-guardian').getStatus?.();
+      if (rStatus && rStatus.recentUnexpectedRestarts >= 2 && getCONFIG().SELF_HEAL_ENABLED) {
+        log(`[PARALLEL] Worker ${id} startup: ${rStatus.recentUnexpectedRestarts} recent unexpected restarts — runtime heal (mirror cycle-cycle-manager.ts:1225)`, 'WARN', 'parallel');
+        const sh = require('./self-heal');
+        if (sh?.performRuntimeHeal) await sh.performRuntimeHeal().catch(() => {});
+      }
+    } catch { /* guardian optional */ }
+
     while (this.running) {
       try {
+        // Gap-5 parity (2026-11-28): mode-aware memory check with preserveBrowser
+        // so the heap guardian doesn't close a worker's page mid-module. Mirrors
+        // cycle-cycle-manager.ts:1187 + 2019.
+        try { await _deps.runtimeHeapGuardian?.checkMemory?.({ preserveBrowser: worker.status === 'in_module' || worker.status === 'answering_question' || worker.status === 'completing_video' || worker.status === 'writing_memo' }); } catch {}
+        // Gap-8 parity (2026-11-28): consume any pending last-resort-mode request
+        // (mirror cycle-cycle-manager.ts:1691-1698), then ask normalcy for a
+        // behavior suggestion (mirror CMM:1847-1885). Best-effort — never crashes.
+        try {
+          const lr = require('./last-resort-mode');
+          if (lr.isLastResortRequested?.() && !lr.isLastResortActive?.()) {
+            lr.enterLastResortMode?.(lr.getPendingReason?.() || 'parallel-worker');
+            lr.clearLastResortRequest?.();
+          }
+        } catch {}
+        const _nSuggestion = await _applyNormalcySuggestion(worker, id);
+        if (_nSuggestion === 'end_session') break;
         // Step 1: Ensure logged in
         worker.status = 'logging_in';
         const loggedIn = await this._ensureLoggedIn(worker, id);
         if (!loggedIn) {
-          log(`[WORKER-${id}] Login failed — retrying in 30s`, 'WARN', 'parallel');
+          _globalLoginFailures++;
+          log(`[WORKER-${id}] Login failed — retrying in 30s (global failures: ${_globalLoginFailures})`, 'WARN', 'parallel');
+          // Gap-B FIX (2026-11-28): fire the self-heal + 3-Ollama discussion
+          // after 8 consecutive login failures (~2-3 min across 3 workers) so
+          // the bot diagnoses + attempts a fix long before the 20-min v12
+          // stagnation backstop below. Cooldown 5 min. Reset on any success.
+          if (_globalLoginFailures >= 8 && !_loginStagnationHealRunning
+              && Date.now() - _lastLoginStagnationHealTs >= 300000 /* 5-min cooldown */) {
+            _loginStagnationHealRunning = true;
+            _lastLoginStagnationHealTs = Date.now();
+            log('[PARALLEL] ' + _globalLoginFailures + ' consecutive login failures — triggering self-heal + 3-Ollama discussion (login-stuck is invisible to the cycle-manager triggers)', 'WARN', 'parallel');
+            try { require('./self-heal').pushSelfHealError?.('login_stuck: ' + _globalLoginFailures + ' consecutive login failures across workers — app not mounting / credentials not typed', 'parallel-coordinator'); } catch {}
+            try {
+              const discussion = require('./self-heal-ollama-discussion');
+              if (discussion?.runOllamaDiscussion) {
+                discussion.runOllamaDiscussion({
+                  problem: _globalLoginFailures + ' consecutive login failures — the bot cannot get past the login page. Identify the root cause (Flutter app not mounting? OAuth redirect not detected? VLM not finding the email/password field? proxy blocking the bundle?) and propose ONE concrete runtime action to recover.',
+                }).then((v: any) => { try { require('./self-heal').pushSelfHealError?.('login_stuck_discussion: ' + v.summary, 'parallel-coordinator'); } catch {} })
+                  .catch(() => {});
+              }
+            } catch { /* discussion optional */ }
+            try {
+              const selfHealMod = require('./self-heal');
+              const fullHeal = selfHealMod.performSelfHeal;
+              if (typeof fullHeal === 'function') {
+                // skipRuntimeHeal:true — the runtime fast-pass always "succeeds"
+                // (cache flush counts gc() as success) and would gate the
+                // code-patch tribunal. Mirror cycle-cycle-manager.ts:4962.
+                Promise.resolve(fullHeal.call(selfHealMod, { skipRuntimeHeal: true, autoApply: true }))
+                  .catch((e: any) => log('[PARALLEL] Login-stuck self-heal error: ' + (e?.message || e), 'ERROR', 'parallel'))
+                  .finally(() => { _loginStagnationHealRunning = false; });
+              } else { _loginStagnationHealRunning = false; }
+            } catch (e: any) { _loginStagnationHealRunning = false; log('[PARALLEL] Login-stuck self-heal require failed: ' + (e?.message || e), 'ERROR', 'parallel'); }
+          }
           await this._sleep(30000);
           continue;
         }
+        // Login succeeded — reset the global failure counter.
+        _globalLoginFailures = 0;
 
         // Step 2: Navigate to assignments page
         worker.status = 'browsing_assignments';
@@ -294,6 +561,14 @@ class ParallelCoordinator {
         }
 
         worker.currentModule = { name: module.name, type: module.type, claimedAt: Date.now() };
+        worker.claimStartedAt = Date.now(); // Gap-7 parity: E_ZERO_PROGRESS wall-clock anchor.
+        worker.zeroProgressTriggered = false; // fresh claim — reset the zero-progress flag.
+        // Gap-2 parity (2026-11-28): reset the per-cycle captcha counter at claim
+        // time, mirroring cycle-cycle-manager.ts:1182.
+        try { _deps.authCaptchaLoopGuard?.resetCycle?.(); } catch {}
+        // Gap-5 parity (2026-11-28): declare mid-module so memory-mode's shed
+        // won't close this worker's page mid-quiz. Mirrors cycle-cycle-manager.ts:4379.
+        try { require('./memory-mode').setMidQuiz?.(true); } catch {}
         log(`[WORKER-${id}] Claimed module (type: ${module.type})`, 'INFO', 'parallel');
 
         // Step 4: Find and click the module card — VISION FIRST. The bot relies on AI
@@ -305,6 +580,7 @@ class ParallelCoordinator {
           || await this._findAndClickModuleCard(worker.page, module.name, id);
         if (!clicked) {
           worker.errors++;
+          _maybeFireDesperateHeal(worker, id, 'module card could not be opened (vision + DOM finder both failed)');
           log(`[WORKER-${id}] Module could not be opened — attempting to release claim for retry`, 'WARN', 'parallel');
           await this._markModuleFailed(module.name, id);
           worker.currentModule = null;
@@ -328,29 +604,106 @@ class ParallelCoordinator {
 
         if (completed) {
           worker.modulesCompleted++;
+          worker.consecutiveFailures = 0; // Gap-1 parity: reset on success.
+          _consecutiveZeroModuleCycles = 0; // Gap-8 producer: completion resets the zero-module streak.
+          globalThis.__lastResortCycleCompletedAny = true; // Gap-8: outcome tracker sees progress.
+          // Gap-4 parity (2026-11-28): methodology rotator on cycle complete
+          // (mirror cycle-cycle-manager.ts:4702-4724). PC's unit is a module, so
+          // worker.modulesCompleted stands in for questionsCompleted.
+          try {
+            const r = require('./methodology-rotator');
+            const ch = r.onCycleComplete?.(worker.modulesCompleted, undefined);
+            if (ch?.change) {
+              log(`[WORKER-${id}] Methodology rotation: ${ch.change.description}`, 'INFO', 'parallel');
+              r.applyChange?.(ch.change, { database: _deps.database, browser: this.browser, page: worker.page, config: getCONFIG() }).catch(() => {});
+              if (ch.externalBackoffMinutes) globalThis.__methodologyExternalBackoffUntil = Date.now() + ch.externalBackoffMinutes * 60000;
+            }
+          } catch { /* rotator optional */ }
           log(`[WORKER-${id}] ✅ Module completed`, 'INFO', 'parallel');
           await this._markModuleDone(module.name, id);
+          // Gap-9 parity (2026-11-28): record progress to the DB + jsonl log
+          // (mirror cycle-cycle-manager.ts:3906).
+          try { _deps.progressTracker?.trackProgress?.({ action: 'module_complete', state: worker.currentModule?.type || 'unknown', timestamp: new Date().toISOString(), questionsCompleted: worker.modulesCompleted }); } catch {}
         } else {
           worker.errors++;
+          _maybeFireDesperateHeal(worker, id, 'module completion failed');
+          _maybeFireZeroProgress(worker, id); // Gap-7: wall-clock zero-progress check.
+          // Gap-8 producer (2026-11-28): 2+ consecutive zero-module iterations →
+          // request last-resort mode (mirror cycle-cycle-manager.ts:4741-4745).
+          _consecutiveZeroModuleCycles++;
+          if (_consecutiveZeroModuleCycles >= 2) {
+            try {
+              const lr = require('./last-resort-mode');
+              if (!lr.isLastResortRequested?.() && !lr.isLastResortActive?.()) {
+                lr.requestLastResort?.(`parallel-repeated-zero-modules-${_consecutiveZeroModuleCycles}`);
+              }
+            } catch {}
+          }
+          // Gap-4 parity: methodology rotator on failure (mirror CMM:4820-4838).
+          try {
+            const r = require('./methodology-rotator');
+            const ch = r.onFailure?.(worker.consecutiveFailures || 1, undefined, undefined, 'module completion failed');
+            if (ch?.change) {
+              log(`[WORKER-${id}] Methodology rotation (on failure): ${ch.change.description}`, 'INFO', 'parallel');
+              r.applyChange?.(ch.change, { database: _deps.database, browser: this.browser, page: worker.page, config: getCONFIG() }).catch(() => {});
+              if (ch.externalBackoffMinutes) globalThis.__methodologyExternalBackoffUntil = Date.now() + ch.externalBackoffMinutes * 60000;
+            }
+          } catch { /* rotator optional */ }
           log(`[WORKER-${id}] ❌ Module failed — will retry later`, 'WARN', 'parallel');
           await this._markModuleFailed(module.name, id);
+          // Gap-9 parity: record the failure for dashboard visibility (cycle-manager
+          // doesn't record failures, but PC's failure visibility is otherwise thinner).
+          try { _deps.progressTracker?.trackProgress?.({ action: 'module_fail', state: worker.currentModule?.type || 'unknown', timestamp: new Date().toISOString(), questionsCompleted: worker.modulesCompleted }); } catch {}
         }
 
         worker.currentModule = null;
         worker.status = 'idle';
         worker.lastActivity = Date.now();
+        // Gap-5 parity (2026-11-28): mid-module ended — memory-mode may now shed
+        // pages again. Mirrors cycle-cycle-manager.ts:4604.
+        try { require('./memory-mode').setMidQuiz?.(false); } catch {}
 
         // Navigate back to assignments for next module
         await this._navigateAssignments(worker, true).catch(() => {});
+        // Gap-1b parity (2026-11-28): record the page visit for normalcy profiling
+        // (mirror cycle-cycle-manager.ts:1480).
+        try { const _url = worker.page?.url?.(); if (_url) _deps.normalcy?.recordPageVisit?.(_url); } catch {}
+        // Gap-8b parity (2026-11-28): record the last-resort effort outcome +
+        // exit last-resort if active (mirror cycle-cycle-manager.ts:5022-5029).
+        try {
+          const lr = require('./last-resort-mode');
+          if (lr.isLastResortActive?.()) {
+            lr.exitLastResortMode?.(completed ? 'module-completed' : 'module-failed');
+            lr.recordEffortOutcome?.(!!completed);
+          }
+        } catch {}
 
       } catch (err: any) {
         worker.errors++;
         worker.status = 'error';
+        _maybeFireDesperateHeal(worker, id, `worker loop error: ${err?.message || err}`);
+        _recordParallelError(worker, id, 'E_WORKER_LOOP'); // Gap-5b: error-rate-spike.
+        _maybeFireZeroProgress(worker, id); // Gap-7: wall-clock zero-progress check.
+        _trackParallelRestart(id); // Gap-6: a worker-loop error often precedes a page relaunch.
+        // Gap-4 parity: methodology rotator on failure (mirror CMM:4820-4838).
+        try {
+          const r = require('./methodology-rotator');
+          const ch = r.onFailure?.(worker.consecutiveFailures || 1, undefined, undefined, `worker loop error: ${err?.message || err}`);
+          if (ch?.change) {
+            log(`[WORKER-${id}] Methodology rotation (on error): ${ch.change.description}`, 'INFO', 'parallel');
+            r.applyChange?.(ch.change, { database: _deps.database, browser: this.browser, page: worker.page, config: getCONFIG() }).catch(() => {});
+          }
+        } catch { /* rotator optional */ }
         log(`[WORKER-${id}] Worker loop error`, 'ERROR', 'parallel');
         if (worker.currentModule) {
           await this._markModuleFailed(worker.currentModule.name, id);
           worker.currentModule = null;
         }
+        // Gap-8b parity: record the last-resort effort outcome (error path).
+        try {
+          const lr = require('./last-resort-mode');
+          if (lr.isLastResortActive?.()) { lr.exitLastResortMode?.('worker-loop-error'); lr.recordEffortOutcome?.(false); }
+        } catch {}
         await this._sleep(10000); // Back off before retrying
       }
     }
@@ -502,6 +855,7 @@ class ParallelCoordinator {
     for (let step = 0; step < maxSteps; step++) {
       let b64 = '';
       try {
+        await _preScreenshot(worker, worker.id);
         const shot = await worker.page.screenshot({ type: 'jpeg', quality: 80 });
         b64 = shot.toString('base64');
         // Ship every vision-login screenshot to the external dashboard app
@@ -537,6 +891,7 @@ class ParallelCoordinator {
           });
         } catch {}
         if (mounted) {
+          worker.blankPageCounter = 0; // Gap-2 parity: real mount — reset the blank-page escalation.
           log(`[WORKER-${id}] Vision login: assignments page reached (${cards.length} module cards) — logged in`, 'INFO', 'parallel');
           return true;
         }
@@ -547,7 +902,41 @@ class ParallelCoordinator {
         // sign-in or type credentials. Fall through to the sign-in / email /
         // password / KMSI checks below; if none match, the existing "no
         // recognizable login state" break at the bottom handles it.
-        log(`[WORKER-${id}] Vision login: VLM saw ${cards.length} cards but Flutter app not mounted (blank page) — hallucination; falling through to sign-in/email/password checks`, 'WARN', 'parallel');
+        // Gap-2 parity (2026-11-28): blank-page escalation, mirroring
+        // cycle-cycle-manager.ts:1760-1772 + 2122-2128. A worker can oscillate
+        // on a blank Flutter page (bodyLen<=3000, no flutter-view) hallucinating
+        // module cards for hours without ever escalating. Reload at 2, full
+        // self-heal at 5. Reset only on a real mount (above).
+        worker.blankPageCounter = (worker.blankPageCounter || 0) + 1;
+        const blankN = worker.blankPageCounter;
+        log(`[WORKER-${id}] Vision login: VLM saw ${cards.length} cards but Flutter app not mounted (blank page) — hallucination; falling through to sign-in/email/password checks (blank-page streak: ${blankN})`, 'WARN', 'parallel');
+        if (blankN >= 2 && worker.page) {
+          try { await worker.page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {}); } catch {}
+          log(`[WORKER-${id}] Blank-page escalation: reloaded (streak ${blankN})`, 'WARN', 'parallel');
+        }
+        if (blankN >= 5 && !_loginStagnationHealRunning && Date.now() - _lastLoginStagnationHealTs >= 300000) {
+          _loginStagnationHealRunning = true;
+          _lastLoginStagnationHealTs = Date.now();
+          log(`[WORKER-${id}] Blank-page escalation: ${blankN} streak — triggering self-heal + 3-Ollama discussion (mirror cycle-cycle-manager.ts:2122)`, 'WARN', 'parallel');
+          try { require('./self-heal').pushSelfHealError?.(`blank_page: worker ${id} stuck on blank Flutter page (streak ${blankN}, bodyLen<=3000)`, 'parallel-coordinator'); } catch {}
+          try {
+            const discussion = require('./self-heal-ollama-discussion');
+            if (discussion?.runOllamaDiscussion) {
+              discussion.runOllamaDiscussion({ problem: `Worker ${id} is stuck on a blank Flutter page (streak ${blankN}) — the bundle isn't mounting (net::ERR_ABORTED?). Identify the root cause and propose ONE concrete runtime action.` })
+                .then((v: any) => { try { require('./self-heal').pushSelfHealError?.(`blank_page_discussion: ${v.summary}`, 'parallel-coordinator'); } catch {} })
+                .catch(() => {});
+            }
+          } catch { /* discussion optional */ }
+          try {
+            const selfHealMod = require('./self-heal');
+            const fullHeal = selfHealMod.performSelfHeal;
+            if (typeof fullHeal === 'function') {
+              Promise.resolve(fullHeal.call(selfHealMod, { skipRuntimeHeal: true, autoApply: true }))
+                .catch((e: any) => log(`[PARALLEL] Blank-page self-heal error: ${e?.message || e}`, 'ERROR', 'parallel'))
+                .finally(() => { _loginStagnationHealRunning = false; });
+            } else { _loginStagnationHealRunning = false; }
+          } catch (e: any) { _loginStagnationHealRunning = false; }
+        }
       }
 
       // MathU landing: "Sign in with Microsoft" button.
@@ -588,6 +977,7 @@ class ParallelCoordinator {
             const ys = [cy, mid, mid - 40, mid + 40];
             log(`[WORKER-${id}] Vision login: clicking "Sign in with Microsoft" at x=${cx} ys=[${ys.join(',')}] (vision ${cy} + center strip)`, 'INFO', 'parallel');
             for (const py of ys) {
+              await _jitter(300, 0.4);
               await worker.page.mouse.click(cx, py).catch(() => {});
               await worker.page.touchscreen.tap(cx, py).catch(() => {});
               await this._sleep(250);
@@ -621,6 +1011,7 @@ class ParallelCoordinator {
           if (ef && typeof ef.x === 'number' && typeof ef.y === 'number') {
             signInAttempts = 0; // advanced past the sign-in step
             await this._visionClick(worker, id, ef, 'email field');
+            await _jitter(250, 0.4);
             await worker.page.keyboard.type(email).catch(() => {});
             await worker.page.keyboard.press('Enter').catch(() => {});
             log(`[WORKER-${id}] Vision login: typed email + pressed Enter`, 'INFO', 'parallel');
@@ -637,6 +1028,7 @@ class ParallelCoordinator {
           if (pf && typeof pf.x === 'number' && typeof pf.y === 'number') {
             signInAttempts = 0; // advanced past the sign-in step
             await this._visionClick(worker, id, pf, 'password field');
+            await _jitter(250, 0.4);
             await worker.page.keyboard.type(password).catch(() => {});
             await worker.page.keyboard.press('Enter').catch(() => {});
             log(`[WORKER-${id}] Vision login: typed password + pressed Enter`, 'INFO', 'parallel');
@@ -664,6 +1056,7 @@ class ParallelCoordinator {
 
     // Final check: did we reach the assignments page?
     try {
+      await _preScreenshot(worker, worker.id);
       const shot = await worker.page.screenshot({ type: 'jpeg', quality: 80 });
       try { if (shot && shot.length) getShipper()?.shipScreenshot?.(shot.toString('base64'), 'screenshot worker-' + id); } catch {}
       const cards = await providers.findCollapsedCardsCoordinates(shot.toString('base64')) || [];
@@ -687,6 +1080,7 @@ class ParallelCoordinator {
       const vp = await worker.page.evaluate(() => ({ w: window.innerWidth || 1440, h: window.innerHeight || 900 })).catch(() => ({ w: 1440, h: 900 }));
       const px = Math.round(coords.x * vp.w), py = Math.round(coords.y * vp.h);
       log(`[WORKER-${id}] Vision login: clicking ${label} at (${px}, ${py})`, 'INFO', 'parallel');
+      await _jitter(300, 0.4);
       await worker.page.mouse.click(px, py).catch(() => {});
       // Also dispatch a touch tap — Flutter web GestureDetector sometimes responds
       // to pointer/touch events when mouse.click does not register on the canvas host.
@@ -712,6 +1106,7 @@ class ParallelCoordinator {
       const providers = _deps.providers;
       if (providers && typeof providers.findCollapsedCardsCoordinates === 'function') {
         try {
+          await _preScreenshot(worker, worker.id);
           const shot = await worker.page.screenshot({ type: 'jpeg', quality: 80 }).catch(() => Buffer.from(''));
           try { if (shot && shot.length) getShipper()?.shipScreenshot?.(shot.toString('base64'), 'screenshot worker-' + id); } catch {}
           const b64 = shot.toString('base64');
@@ -877,6 +1272,7 @@ class ParallelCoordinator {
     const providers = _deps.providers;
     if (!providers || typeof providers.findCollapsedCardsCoordinates !== 'function') return false;
     try {
+      await _preScreenshot(worker, worker.id);
       const screenshot = await worker.page.screenshot({ type: 'jpeg', quality: 80 }).catch(() => Buffer.from(''));
       try { if (screenshot && screenshot.length) getShipper()?.shipScreenshot?.(screenshot.toString('base64'), 'screenshot worker-' + id); } catch {}
       const base64 = screenshot.toString('base64');
@@ -892,6 +1288,7 @@ class ParallelCoordinator {
       const px = Math.round(vx * vp.w);
       const py = Math.round(vy * vp.h);
       log(`[WORKER-${id}] Vision: clicking module card at (${px}, ${py}) [viewport ${Math.round(vx * 100)}%, ${Math.round(vy * 100)}%]`, 'INFO', 'parallel');
+      await _jitter(300, 0.4);
       await worker.page.mouse.click(px, py).catch(() => {});
       // Also dispatch a touch tap — Flutter web GestureDetector sometimes responds
       // to pointer/touch events when mouse.click does not register on the canvas host.
@@ -1056,6 +1453,7 @@ class ParallelCoordinator {
     log(`[WORKER-${id}] Memo prompt extracted`, 'INFO', 'parallel');
 
     // Use the AI tribunal to generate the memo
+    await _preScreenshot(worker, worker.id);
     const screenshot = await worker.page.screenshot({ type: 'jpeg', quality: 80 }).catch(() => Buffer.from(''));
     try { if (screenshot && screenshot.length) getShipper()?.shipScreenshot?.(screenshot.toString('base64'), 'screenshot worker-' + id); } catch {}
     const base64 = screenshot.toString('base64');
@@ -1117,6 +1515,7 @@ class ParallelCoordinator {
 
     while (questionsAnswered < maxQuestions) {
       // Take a screenshot
+      await _preScreenshot(worker, worker.id);
       const screenshot = await worker.page.screenshot({ type: 'jpeg', quality: 80 }).catch(() => Buffer.from(''));
       try { if (screenshot && screenshot.length) getShipper()?.shipScreenshot?.(screenshot.toString('base64'), 'screenshot worker-' + id); } catch {}
       const base64 = screenshot.toString('base64');
@@ -1139,20 +1538,48 @@ class ParallelCoordinator {
         return false;
       }
 
+      // Gap-3 parity (2026-11-28): economy quotas — when economy mode is active,
+      // halve the tribunal cadence (mirror cycle-cycle-manager.ts:2629-2631, which
+      // only logs; this additionally skips every other call to actually save spend).
+      try {
+        if (_deps.economyQuotaRations?.isEconomyMode?.() && questionsAnswered % 2 === 1) {
+          log(`[WORKER-${id}] Economy mode — skipping tribunal call this iteration`, 'INFO', 'parallel');
+          await this._sleep(3000);
+          continue;
+        }
+      } catch {}
       const aiResult = await providers.determineNextAction(base64, { type: 'exercise' }).catch(() => null);
       if (!aiResult) {
         log(`[WORKER-${id}] AI returned no answer — retrying`, 'WARN', 'parallel');
         await this._sleep(5000);
         continue;
       }
+      // Gap-2 parity (2026-11-28): record captcha appearances (mirror
+      // cycle-cycle-manager.ts:4370). The AI tribunal sets currentState='captcha'
+      // when it sees a captcha challenge; the loop guard tracks the rate + cools
+      // down (30min) after CAPTCHA_LOOP_CYCLE_LIMIT=5 / HOUR_LIMIT=10.
+      if (aiResult?.currentState === 'captcha') {
+        try { _deps.authCaptchaLoopGuard?.recordCaptcha?.(); } catch {}
+      }
 
-      // Execute the answer (click, type, etc.)
+      // Execute the answer (click, type, etc.) — but if the captcha loop guard is
+      // in cooldown, wait instead of acting (mirror CMM:2265-2269).
+      try {
+        if (_deps.authCaptchaLoopGuard?.isCaptchaLooping?.()) {
+          const cd = _deps.authCaptchaLoopGuard.getCaptchaCooldownRemaining?.() || 1800000;
+          log(`[WORKER-${id}] Captcha loop cooldown — waiting ${Math.min(cd, 60000)}ms`, 'WARN', 'parallel');
+          await this._sleep(Math.min(cd, 60000));
+          continue;
+        }
+      } catch {}
       const actionExecutor = _deps.actionExecutor;
       if (actionExecutor && typeof actionExecutor.executeAction === 'function') {
         await actionExecutor.executeAction(worker.page, aiResult).catch(() => {});
       }
 
       questionsAnswered++;
+      // Gap-9 parity (2026-11-28): record per-question progress (mirror CMM:3906).
+      try { _deps.progressTracker?.trackProgress?.({ action: 'question_answered', state: aiResult?.currentState, timestamp: new Date().toISOString(), questionsCompleted: worker.modulesCompleted }); } catch {}
       log(`[WORKER-${id}] Answered question ${questionsAnswered}`, 'INFO', 'parallel');
       await this._sleep(3000); // Wait for next question to load
     }
@@ -1170,6 +1597,7 @@ class ParallelCoordinator {
 
     // Take screenshots and let AI decide what to do for up to 20 actions
     for (let i = 0; i < 20; i++) {
+      await _preScreenshot(worker, worker.id);
       const screenshot = await worker.page.screenshot({ type: 'jpeg', quality: 80 }).catch(() => Buffer.from(''));
       try { if (screenshot && screenshot.length) getShipper()?.shipScreenshot?.(screenshot.toString('base64'), 'screenshot worker-' + id); } catch {}
       const base64 = screenshot.toString('base64');
@@ -1177,15 +1605,37 @@ class ParallelCoordinator {
       const providers = _deps.providers;
       if (!providers) return false;
 
+      // Gap-3 parity (2026-11-28): economy quotas — halve tribunal cadence when active.
+      try {
+        if (_deps.economyQuotaRations?.isEconomyMode?.() && i % 2 === 1) {
+          log(`[WORKER-${id}] Economy mode — skipping tribunal call this iteration`, 'INFO', 'parallel');
+          await this._sleep(3000);
+          continue;
+        }
+      } catch {}
       const aiResult = await providers.determineNextAction(base64, { type: 'unknown' }).catch(() => null);
       if (!aiResult) {
         await this._sleep(5000);
         continue;
       }
+      // Gap-2 parity (2026-11-28): record captcha + cool down if looping.
+      if (aiResult?.currentState === 'captcha') {
+        try { _deps.authCaptchaLoopGuard?.recordCaptcha?.(); } catch {}
+      }
+      try {
+        if (_deps.authCaptchaLoopGuard?.isCaptchaLooping?.()) {
+          const cd = _deps.authCaptchaLoopGuard.getCaptchaCooldownRemaining?.() || 1800000;
+          log(`[WORKER-${id}] Captcha loop cooldown — waiting ${Math.min(cd, 60000)}ms`, 'WARN', 'parallel');
+          await this._sleep(Math.min(cd, 60000));
+          continue;
+        }
+      } catch {}
 
       // If AI says "wait" or "done", we might be finished
       if (aiResult.actionType === 'wait' && aiResult.currentState === 'score_screen') {
         log(`[WORKER-${id}] ✅ Score screen detected — module complete`, 'INFO', 'parallel');
+        // Gap-9 parity: record the completion.
+        try { _deps.progressTracker?.trackProgress?.({ action: 'module_complete', state: 'score_screen', timestamp: new Date().toISOString(), questionsCompleted: worker.modulesCompleted }); } catch {}
         return true;
       }
 
@@ -1194,6 +1644,8 @@ class ParallelCoordinator {
       if (actionExecutor && typeof actionExecutor.executeAction === 'function') {
         await actionExecutor.executeAction(worker.page, aiResult).catch(() => {});
       }
+      // Gap-9 parity: record per-action progress.
+      try { _deps.progressTracker?.trackProgress?.({ action: 'ai_action', state: aiResult?.currentState, timestamp: new Date().toISOString(), questionsCompleted: worker.modulesCompleted }); } catch {}
 
       await this._sleep(3000);
     }
@@ -1487,29 +1939,39 @@ class ParallelCoordinator {
             log('[PARALLEL] Login stagnation: all ' + workers.length + " workers stuck in 'logging_in' with 0 modules completed for " + stagnationMin + 'min — triggering self-heal (existing triggers miss this: no restarts/OOM/errors, never enter a module cycle)', 'WARN', 'parallel');
             try {
               const selfHealMod = require('./self-heal');
-              const rtHeal = typeof selfHealMod.performRuntimeHeal === 'function' ? selfHealMod.performRuntimeHeal() : Promise.resolve({ healed: false });
-              rtHeal.then((rtResult: any) => {
-                if (rtResult?.healed) {
-                  const avenues = (rtResult.results || []).filter((r: any) => r.healed).map((r: any) => r.avenue).join(', ');
-                  log('[PARALLEL] Login-stagnation runtime heal SUCCEEDED: ' + avenues + ' — workers should progress next cycle', 'INFO', 'parallel');
-                  _loginStagnationHealRunning = false;
-                } else {
-                  log('[PARALLEL] Login-stagnation runtime heal did not fix it — escalating to FULL self-heal (auditor will diagnose the login/mount failure + propose a patch)', 'WARN', 'parallel');
-                  const fullHeal = selfHealMod.performSelfHeal;
-                  if (typeof fullHeal === 'function') {
-                    Promise.resolve(fullHeal.call(selfHealMod)).then((fullResult: any) => {
-                      if (fullResult?.healed) log('[PARALLEL] Login-stagnation FULL self-heal SUCCEEDED — patch deployed', 'INFO', 'parallel');
-                      else log('[PARALLEL] Login-stagnation FULL self-heal did not heal — will retry after 30-min cooldown', 'WARN', 'parallel');
-                    }).catch((e: any) => log('[PARALLEL] Login-stagnation full self-heal error: ' + (e?.message || e), 'ERROR', 'parallel'))
-                      .finally(() => { _loginStagnationHealRunning = false; });
-                  } else {
-                    _loginStagnationHealRunning = false;
-                  }
+              // Gap-A FIX (2026-11-28): the old code called performRuntimeHeal()
+              // first and gated the full self-heal on rtResult.healed — but
+              // runtimeHealCacheFlush (self-heal.ts:2133) ALWAYS returns
+              // healed:true (it counts global.gc() as a success), so the
+              // code-patch tribunal was NEVER reached. The cycle-manager already
+              // fixed this exact trap with { skipRuntimeHeal: true }
+              // (cycle-cycle-manager.ts:4962). Mirror that: skip the no-op
+              // runtime preflight + go straight to the full self-heal. First
+              // push the error context + run the 3-Ollama discussion so the
+              // models diagnose the login-stuck + the verdict lands in the error
+              // buffer the tribunal reads (getRecentErrors).
+              try { require('./self-heal').pushSelfHealError?.('login_stagnation: all ' + workers.length + " workers stuck in 'logging_in' for " + stagnationMin + 'min, 0 modules completed — Flutter bundle aborting / app not mounting', 'parallel-coordinator'); } catch {}
+              try {
+                const discussion = require('./self-heal-ollama-discussion');
+                if (discussion?.runOllamaDiscussion) {
+                  discussion.runOllamaDiscussion({
+                    problem: "Login stagnation — all " + workers.length + " workers stuck in 'logging_in' for " + stagnationMin + " min with 0 modules completed. The Flutter bundle is being aborted (net::ERR_ABORTED) so the app never mounts; the render-wait polls 120s for a <flutter-view> that never appears. Identify the root cause and propose ONE concrete runtime action to recover.",
+                    workerStates: workers.map((w: any) => ({ id: w.id, status: w.status, completed: w.completed, errors: w.errors })),
+                    uptimeSeconds: uptime,
+                  }).then((v: any) => { try { require('./self-heal').pushSelfHealError?.('login_stagnation_discussion: ' + v.summary, 'parallel-coordinator'); } catch {} })
+                    .catch(() => {});
                 }
-              }).catch((e: any) => {
-                log('[PARALLEL] Login-stagnation runtime heal error: ' + (e?.message || e), 'ERROR', 'parallel');
+              } catch { /* discussion optional */ }
+              const fullHeal = selfHealMod.performSelfHeal;
+              if (typeof fullHeal === 'function') {
+                Promise.resolve(fullHeal.call(selfHealMod, { skipRuntimeHeal: true, autoApply: true })).then((fullResult: any) => {
+                  if (fullResult?.healed) log('[PARALLEL] Login-stagnation FULL self-heal SUCCEEDED — patch deployed', 'INFO', 'parallel');
+                  else log('[PARALLEL] Login-stagnation FULL self-heal did not heal — will retry after 30-min cooldown', 'WARN', 'parallel');
+                }).catch((e: any) => log('[PARALLEL] Login-stagnation full self-heal error: ' + (e?.message || e), 'ERROR', 'parallel'))
+                  .finally(() => { _loginStagnationHealRunning = false; });
+              } else {
                 _loginStagnationHealRunning = false;
-              });
+              }
             } catch (e: any) {
               _loginStagnationHealRunning = false;
               log('[PARALLEL] Login-stagnation self-heal require failed: ' + (e?.message || e), 'ERROR', 'parallel');
