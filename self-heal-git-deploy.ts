@@ -1,4 +1,12 @@
 'use strict';
+// GHA normalization (2026-11-28): GitHub Actions auto-sets GITHUB_REPOSITORY
+// (owner/repo) but NOT GITHUB_REPO. Without this, hasGithub (lines 858/1439)
+// is false on GHA → audit-approved patches never deploy → the overlay/heal is
+// lost on the next ephemeral runner. Normalize once at module load so every
+// process.env.GITHUB_REPO read below works on GitHub Actions.
+if (!process.env.GITHUB_REPO && process.env.GITHUB_REPOSITORY) {
+  process.env.GITHUB_REPO = process.env.GITHUB_REPOSITORY;
+}
 // Last modified: 2026-08-12 — Remote git commit + Render deploy for self-heal
 //
 // ═══════════════════════════════════════════════════════════════════════════════
