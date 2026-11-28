@@ -1,0 +1,231 @@
+'use strict';
+
+// self-heal-ollama-discussion.ts
+// Three-Ollama discussion segment for self-heal diagnosis.
+//
+// When the bot hits a stuck state (login-stagnation, low-memory, repeated
+// failure), this module asks 3 Ollama instances to INDEPENDENTLY analyze the
+// problem and propose a runtime fix, then aggregates their verdicts. This is
+// the "discussion segment" that lets the AI models identify the problem so the
+// user doesn't have to — modeled on self-heal-auditor.ts's _expandOllamaVariants
+// + auditPatchWithTribunal.runTier (parallel Promise.allSettled of Ollama calls,
+// the codebase's proven pattern for 3-vote consensus from Ollama).
+//
+// Three instances are configured via env vars:
+//   OLLAMA_BASE_URL_1/2/3 + OLLAMA_MODEL_1/2/3  -> 3 separate endpoints/models
+// If those are unset, it falls back to 3 independent framings on the single
+// OLLAMA_BASE_URL / OLLAMA_MODEL (the same pattern self-heal-auditor uses for
+// 3-vote consensus from one local model — no extra `ollama pull` required).
+//
+// Each instance returns JSON {rootCause, proposedFix, risk, confidence}. The
+// module picks the majority root cause + the most-supported fix, logs every
+// vote (so the dashboard shows the full discussion), and returns a structured
+// verdict. Defensive end-to-end: Ollama-down -> empty votes -> "no quorum"
+// verdict (the caller proceeds with the existing self-heal). Never blocks the
+// worker loop — each call has a 60s timeout and the caller fire-and-forgets.
+
+const CALL_TIMEOUT_MS = 60000;
+
+let _log: any = null;
+export function _injectDependencies(deps: any) {
+  if (deps?.logger) _log = deps.logger;
+}
+
+function log(msg: string, level: string) {
+  try {
+    // Route through the codebase logger (require('./logger') — same pattern as
+    // providers-base._getLog) so the discussion reaches the dashboard via the
+    // log shipper, NOT just console. Falls back to console if unavailable.
+    let l: any = _log;
+    if (!l) { try { l = require('./logger'); } catch { l = null; } }
+    if (l && typeof l.log === 'function') l.log(msg, level, 'ollama-discussion');
+    else console.log('[' + level + '] [ollama-discussion] ' + msg);
+  } catch { /* never throw from logging */ }
+}
+
+// 3 independent framings for single-instance mode. These are DIAGNOSIS-focused
+// (different from self-heal-auditor's security/correctness/intent, which review
+// code patches). Each framing evaluates the stuck state from a different angle
+// so the 3 votes are genuinely independent reasoning paths, not 3 copies.
+const DISCUSSION_FRAMINGS = [
+  {
+    tag: 'root-cause',
+    temperature: 0.1, // deterministic — pin the most likely cause
+    system: 'You are a senior debug engineer diagnosing a stuck automation bot. Identify the SINGLE most likely ROOT CAUSE of the described problem. Be specific and concrete: name the component, the failure mechanism, and the evidence. Do not propose a fix — just name the cause.',
+  },
+  {
+    tag: 'fix-proposal',
+    temperature: 0.3, // slightly exploratory — surface a pragmatic action
+    system: 'You are a pragmatic site-reliability engineer proposing a RUNTIME fix for a stuck automation bot. Propose ONE concrete action the bot can take RIGHT NOW at runtime (NO code edits): reload the page, restart a worker, rotate the proxy, clear a cache, reduce worker count, navigate fresh, wait longer for a bundle. State the action and why it should work.',
+  },
+  {
+    tag: 'risk-check',
+    temperature: 0.5, // skeptical lens — catch what would make it worse
+    system: 'You are a skeptical reviewer stress-checking recovery actions for a stuck automation bot. Given the problem, identify the biggest RISK in the likely fixes and what the bot must NOT do (e.g. do not close the browser mid-quiz, do not lose the session, do not spam retries, do not abort a bundle that is still loading). Be specific about what could make it worse.',
+  },
+];
+
+interface Vote {
+  tag: string;
+  rootCause: string;
+  proposedFix: string;
+  risk: string;
+  confidence: number; // 0..1
+  rawError?: string; // set when the call failed / was unparseable
+}
+
+interface Verdict {
+  problem: string;
+  rootCause: string; // majority root cause, or "no quorum"
+  proposedFix: string;
+  risk: string;
+  confidence: number;
+  votes: Vote[];
+  summary: string; // human-readable, for logging + pushSelfHealError
+  quorum: boolean; // did >=2 of 3 instances respond with a parseable cause?
+}
+
+// Resolve the 3 Ollama call targets: 3 separate endpoints/models if env-configured,
+// else 3 framings on the single endpoint/model.
+function _resolveTargets(): Array<{ baseUrl: string; model: string; tag: string; temperature: number; system: string }> {
+  const baseDefault = process.env.OLLAMA_BASE_URL || 'http://localhost:11434';
+  const modelDefault = process.env.OLLAMA_MODEL || 'qwen2.5vl:7b';
+  const endpoints = [process.env.OLLAMA_BASE_URL_1, process.env.OLLAMA_BASE_URL_2, process.env.OLLAMA_BASE_URL_3];
+  const models = [process.env.OLLAMA_MODEL_1, process.env.OLLAMA_MODEL_2, process.env.OLLAMA_MODEL_3];
+  const anyExplicit = endpoints.some(Boolean) || models.some(Boolean);
+  if (anyExplicit) {
+    // 3 separate instances. Fill gaps with the single-instance default so a
+    // partial config (e.g. only OLLAMA_MODEL_1/2 set) still yields 3 calls.
+    return [0, 1, 2].map((i) => ({
+      baseUrl: endpoints[i] || baseDefault,
+      model: models[i] || modelDefault,
+      tag: 'instance-' + (i + 1),
+      temperature: 0.2,
+      system: 'You are one of three Ollama instances in a self-heal discussion. Independently diagnose the bot problem and propose a runtime fix. Do not assume the other instances agree.',
+    }));
+  }
+  // Single instance -> 3 independent framings (self-heal-auditor pattern).
+  return DISCUSSION_FRAMINGS.map((f) => ({
+    baseUrl: baseDefault,
+    model: modelDefault,
+    tag: f.tag,
+    temperature: f.temperature,
+    system: f.system,
+  }));
+}
+
+function _buildPrompt(ctx: any): string {
+  const lines: string[] = [];
+  lines.push('A self-heal discussion has been triggered for an automation bot (a MathU coursework bot running 3 parallel Playwright workers via Ollama vision). Diagnose the problem and propose a runtime fix.');
+  lines.push('');
+  lines.push('PROBLEM: ' + ctx.problem);
+  if (ctx.uptimeSeconds) lines.push('Uptime: ' + Math.round(ctx.uptimeSeconds / 60) + ' min');
+  if (ctx.memorySnapshot) lines.push('Memory: ' + ctx.memorySnapshot);
+  if (ctx.workerStates && ctx.workerStates.length) {
+    lines.push('Workers: ' + ctx.workerStates.map((w: any) => '#' + w.id + '=' + w.status + '(\u2705' + (w.completed || 0) + '/\u274c' + (w.errors || 0) + ')').join(' '));
+  }
+  if (ctx.recentErrors && ctx.recentErrors.length) {
+    lines.push('Recent errors:');
+    ctx.recentErrors.slice(-12).forEach((e: string) => lines.push('  - ' + e));
+  }
+  lines.push('');
+  lines.push('Respond as JSON ONLY: {"rootCause": "<one sentence>", "proposedFix": "<one concrete runtime action, no code edits>", "risk": "<biggest risk / what not to do>", "confidence": <0.0-1.0>}.');
+  return lines.join('\n');
+}
+
+function _parseVote(raw: string, tag: string): Vote {
+  try {
+    // Tolerant JSON extraction — Ollama sometimes wraps JSON in prose.
+    const m = raw.match(/\{[\s\S]*\}/);
+    const parsed: any = m ? JSON.parse(m[0]) : JSON.parse(raw);
+    return {
+      tag,
+      rootCause: String(parsed.rootCause || '').slice(0, 400),
+      proposedFix: String(parsed.proposedFix || '').slice(0, 400),
+      risk: String(parsed.risk || '').slice(0, 400),
+      confidence: typeof parsed.confidence === 'number' ? Math.max(0, Math.min(1, parsed.confidence)) : 0.5,
+    };
+  } catch {
+    return { tag, rootCause: '(unparseable: ' + String(raw).slice(0, 120) + ')', proposedFix: '', risk: '', confidence: 0, rawError: 'parse-failed' };
+  }
+}
+
+function _aggregate(votes: Vote[], problem: string): Verdict {
+  const valid = votes.filter((v) => !v.rawError && v.rootCause && v.rootCause !== '(unparseable)');
+  const quorum = valid.length >= 2;
+  let rootCause = 'no quorum';
+  let proposedFix = '';
+  let risk = '';
+  let confidence = 0;
+  if (quorum) {
+    // Majority root cause: group by a normalized prefix, pick the largest group.
+    const groups = new Map<string, Vote[]>();
+    for (const v of valid) {
+      const key = v.rootCause.slice(0, 80).toLowerCase();
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key)!.push(v);
+    }
+    let best: Vote[] = [];
+    for (const g of groups.values()) if (g.length > best.length) best = g;
+    rootCause = best[0]?.rootCause || valid[0].rootCause;
+    // Proposed fix: the shortest non-empty one (most concrete/actionable).
+    const fixes = valid.map((v) => v.proposedFix).filter(Boolean).sort((a, b) => a.length - b.length);
+    proposedFix = fixes[0] || '';
+    risk = valid.map((v) => v.risk).filter(Boolean)[0] || '';
+    confidence = best.reduce((s, v) => s + v.confidence, 0) / best.length;
+  }
+  const summary = quorum
+    ? '[3-Ollama discussion] rootCause="' + rootCause + '" fix="' + proposedFix + '" risk="' + risk + '" confidence=' + confidence.toFixed(2) + ' (' + valid.length + '/3 agreed)'
+    : '[3-Ollama discussion] NO QUORUM — only ' + valid.length + '/3 instances responded. Votes: ' + votes.map((v) => v.tag + '=' + (v.rawError || 'ok')).join(',');
+  return { problem, rootCause, proposedFix, risk, confidence, votes, summary, quorum };
+}
+
+/**
+ * Run the 3-Ollama discussion. Returns a structured verdict. Always resolves
+ * (never throws) — callers can fire-and-forget or await.
+ */
+export async function runOllamaDiscussion(ctx: any): Promise<Verdict> {
+  const targets = _resolveTargets();
+  const prompt = _buildPrompt(ctx);
+  log('Discussion started: ' + ctx.problem + ' (' + targets.length + ' targets: ' + targets.map((t) => t.tag + '@' + t.model).join(',') + ')', 'WARN');
+
+  let callFn: any = null;
+  try { callFn = require('./providers-base').callChatCompletionWithRollback; } catch { callFn = null; }
+  if (!callFn) {
+    log('providers-base.callChatCompletionWithRollback unavailable — discussion aborted', 'ERROR');
+    return _aggregate(targets.map((t) => ({ tag: t.tag, rootCause: '', proposedFix: '', risk: '', confidence: 0, rawError: 'no-call-fn' })), ctx.problem);
+  }
+
+  const apiKey = process.env.OLLAMA_API_KEY || 'ollama';
+  const results: PromiseSettledResult<string>[] = await Promise.allSettled(
+    targets.map((t) => {
+      const endpoint = t.baseUrl.replace(/\/$/, '') + '/v1/chat/completions';
+      const ctrl = new AbortController();
+      const to = setTimeout(() => ctrl.abort(), CALL_TIMEOUT_MS);
+      return callFn(endpoint, apiKey, t.model, /*base64Image=*/ null, prompt, 'OllamaDiscussion', {
+        signal: ctrl.signal,
+        temperature: t.temperature,
+        systemMessage: t.system,
+        responseFormat: { type: 'json_object' },
+        maxTokens: 600,
+      }).finally(() => clearTimeout(to));
+    })
+  );
+
+  const votes: Vote[] = results.map((r, i) => {
+    if (r.status === 'fulfilled' && typeof r.value === 'string' && r.value.trim()) {
+      const v = _parseVote(r.value, targets[i].tag);
+      log('  [' + targets[i].tag + '] rootCause=' + v.rootCause.slice(0, 80) + ' fix=' + v.proposedFix.slice(0, 80) + ' conf=' + v.confidence, 'INFO');
+      return v;
+    }
+    const reason = r.status === 'rejected' ? String((r as any).reason?.message || (r as any).reason || '').slice(0, 120) : 'empty';
+    log('  [' + targets[i].tag + '] FAILED: ' + reason, 'WARN');
+    return { tag: targets[i].tag, rootCause: '', proposedFix: '', risk: '', confidence: 0, rawError: reason };
+  });
+
+  const verdict = _aggregate(votes, ctx.problem);
+  log(verdict.summary, verdict.quorum ? 'INFO' : 'WARN');
+  return verdict;
+}
+
+module.exports = { runOllamaDiscussion, _injectDependencies };
