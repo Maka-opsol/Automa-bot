@@ -529,7 +529,10 @@ async function _runFixConsensus(prompt: string, models: any, totalModels: number
   // NO Cloudflare, Gemini, or any other non-codegen provider.
 
   if (allPromises.length === 0) {
-    log('No codegen providers available. Need BAZAARLINK_API_KEY, VOIDAI_API_KEY, or MISTRAL_CODE_API_KEY.', 'ERROR', 'codegen');
+    const _bl = !!(getCONFIG().BAZAARLINK_API_KEY || process.env.BAZAARLINK_API_KEY);
+    const _vd = !!(getCONFIG().VOIDAI_API_KEY || process.env.VOIDAI_API_KEY);
+    const _ms = !!(getCONFIG().MISTRAL_CODE_API_KEY || process.env.MISTRAL_CODE_API_KEY);
+    log(`No codegen providers available. Key presence — BAZAARLINK_API_KEY=${_bl}, VOIDAI_API_KEY=${_vd}, MISTRAL_CODE_API_KEY=${_ms}. If a key shows SET but the provider still has 0 models, check BazaarLink daily-limit/credits or the VoidAI model list. If all show EMPTY, the workflow env mapping (mathu-bot-loop.yml) is not forwarding the secrets to the bot step.`, 'ERROR', 'codegen');
     return null;
   }
 
@@ -688,10 +691,41 @@ async function _fallbackToGeneralProviders(prompt: string, signal: any): Promise
     } catch (err: any) {
       const latency = Date.now() - start;
       const errMsg = String(err.message || err).substring(0, 200);
-      log(`Fallback ${provider.name} failed: ${errMsg} (${latency}ms)`, 'WARN', 'codegen');
-      recordProviderResult(provider.name, false, latency);
-      addProviderFailure(provider.name, err);
-      collected.push({ provider: provider.name, fixes: [], error: errMsg });
+      // Context-length recovery (2026-11-28): local Ollama models (e.g.
+      // llava:7b, ~4k context) can't fit the full codegen prompt → HTTP 400
+      // "the prompt is longer than the context length currently available to
+      // the model". Ollama is meant to be the next resort when cloud codegen +
+      // general providers fail, so retry with a progressively truncated prompt
+      // (halve down to ~800 chars) until it fits. A recovered fix is treated as
+      // a normal success; only if all truncations fail do we record the failure.
+      const isContextLen = /context length|prompt is longer|too long/i.test(String(err.message || err));
+      let recovered: any[] | null = null;
+      if (isContextLen) {
+        let truncated = prompt;
+        for (let att = 1; att <= 3 && !recovered; att++) {
+          truncated = truncated.slice(0, Math.max(800, Math.floor(truncated.length / 2)));
+          if (signal?.aborted) break;
+          try {
+            const rt = await provider.fn(null, truncated, signal, { validate: false });
+            if (rt && typeof rt === 'string' && rt.trim()) {
+              const f2 = validateFixArray(parseCodegenResponse(rt));
+              if (f2.length > 0) recovered = f2;
+            }
+          } catch (retryErr: any) {
+            log(`Fallback ${provider.name}: truncated retry ${att} failed: ${String(retryErr.message || retryErr).substring(0, 120)}`, 'DEBUG', 'codegen');
+          }
+        }
+      }
+      if (recovered) {
+        log(`Fallback ${provider.name}: recovered via truncated prompt — ${recovered.length} valid fix(es) (${latency}ms)`, 'INFO', 'codegen');
+        recordProviderResult(provider.name, true, latency);
+        collected.push({ provider: provider.name, fixes: recovered });
+      } else {
+        log(`Fallback ${provider.name} failed: ${errMsg} (${latency}ms)`, 'WARN', 'codegen');
+        recordProviderResult(provider.name, false, latency);
+        addProviderFailure(provider.name, err);
+        collected.push({ provider: provider.name, fixes: [], error: errMsg });
+      }
     }
   }
 
