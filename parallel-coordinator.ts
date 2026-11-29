@@ -802,6 +802,88 @@ class ParallelCoordinator {
    * "Already logged in" guess. The Flutter SPA's URL does not change between pages
    * (providers-prompts.ts:207), so vision — not URL — must drive every step.
    */
+  /**
+   * Execute a RUNTIME recovery action proposed by the Ollama discussion
+   * (2026-11-29). A blank Flutter page is a runtime/network failure (the
+   * bundle isn't mounting — net::ERR_ABORTED / ERR_CONNECTION_RESET on the
+   * flaky proxy), NOT a code bug, so codegen patches cannot fix it. When the
+   * discussion reaches quorum on a runtime fix (restart worker / reload page /
+   * rotate proxy), execute it directly instead of falling through to
+   * code-patching self-heal.
+   *
+   * Classifies the proposedFix text + runs the matching action:
+   *  - rotate proxy → network-ip-rotator.rotateProxy() (then restart so the
+   *    new context picks up the rotated proxy)
+   *  - restart worker → close page + context, recreate via _createWorker
+   *  - reload page → hard page.goto(APP_URL) (fresh load, clears poisoned
+   *    socket/bundle state); only when restart was NOT also requested
+   * Returns {action, ok:true} on success, null if no runtime action matched.
+   */
+  private async _executeRuntimeRecovery(worker: WorkerState, id: number, proposedFix: string): Promise<{ action: string; ok: boolean } | null> {
+    const log = getLog();
+    const fix = String(proposedFix || '').toLowerCase();
+    if (!fix) return null;
+    const cfg = getCONFIG();
+    const appUrl = (cfg && cfg.APP_URL) || '';
+
+    // Classify the verdict text. Inclusive by design: the discussion is primed
+    // to propose ONE concrete runtime action, so a false positive (treating a
+    // borderline phrase as restart) is low-risk — restarting a worker just
+    // yields a fresh context. Order: rotate first (so restart picks up the new
+    // proxy), then restart (stronger than reload), then reload.
+    const wantsRotate = /(rotate|change|switch|new|different)\s+(the\s+)?proxy|proxy\s+(rotation|change|switch)/.test(fix);
+    const wantsRestart = /(restart|relaunch|recreat\w*|reset)\s+.*?(worker|context|page|woker)|close\s+.*?context|new\s+(browser\s+)?context/.test(fix)
+      || (/restart/.test(fix) && /(worker|context|page|bundle|flutter)/.test(fix));
+    const wantsReload = /(hard[-\s]?reload|reload|refresh\s+(the\s+)?page|renavigate|navigate\s+to\s+(the\s+)?url|goto|retry\s+(the\s+)?(bundle\s+)?load|load.*page\s+again)/.test(fix);
+
+    if (!wantsRotate && !wantsRestart && !wantsReload) return null;
+
+    try {
+      // 1. Rotate proxy first (if requested) so the recreated context uses it.
+      if (wantsRotate) {
+        try {
+          const rot = require('./network-ip-rotator');
+          if (typeof rot.rotateProxy === 'function') {
+            const newProxy = rot.rotateProxy();
+            log(`[WORKER-${id}] Runtime verdict: rotated proxy → ${newProxy ? 'new proxy assigned' : 'no fresh proxy returned (may retry)'}`, 'INFO', 'parallel');
+          } else if (typeof rot.ensureValidProxy === 'function') {
+            await rot.ensureValidProxy();
+            log(`[WORKER-${id}] Runtime verdict: ensureValidProxy() ran`, 'INFO', 'parallel');
+          }
+        } catch (e: any) {
+          log(`[WORKER-${id}] Proxy rotation failed (proceeding to restart/reload): ${e?.message || e}`, 'WARN', 'parallel');
+        }
+      }
+
+      // 2. Reload (softest) — only when restart was NOT also requested.
+      if (wantsReload && !wantsRestart && worker.page) {
+        try {
+          const target = appUrl || worker.page.url();
+          await worker.page.goto(target, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+          log(`[WORKER-${id}] Runtime verdict: hard-reloaded page${appUrl ? ' → APP_URL' : ''}`, 'INFO', 'parallel');
+          return { action: wantsRotate ? 'rotate-proxy+reload-page' : 'reload-page', ok: true };
+        } catch (e: any) {
+          log(`[WORKER-${id}] Hard reload failed — escalating to full restart: ${e?.message || e}`, 'WARN', 'parallel');
+        }
+      }
+
+      // 3. Restart (strongest) — close the stuck page + context, recreate the
+      // worker. This clears any poisoned socket / half-loaded bundle state,
+      // which is exactly what the discussion verdict ("Restart Worker N",
+      // "close BrowserContext", "clear cache and restart") is asking for.
+      try { await worker.page?.close?.().catch(() => {}); } catch {}
+      try { await worker.context?.close?.().catch(() => {}); } catch {}
+      this.workers.delete(id);
+      await this._createWorker(id);
+      log(`[WORKER-${id}] Runtime verdict: restarted worker (closed page+context, recreated via _createWorker)`, 'INFO', 'parallel');
+      const action = wantsRotate ? 'rotate-proxy+restart-worker' : (wantsReload ? 'reload-escalated-to-restart-worker' : 'restart-worker');
+      return { action, ok: true };
+    } catch (e: any) {
+      log(`[WORKER-${id}] Runtime verdict execution failed: ${e?.message || e}`, 'ERROR', 'parallel');
+      return null;
+    }
+  }
+
   private async _visionLogin(worker: WorkerState, id: number, providers: any): Promise<boolean> {
     const log = getLog();
     const cfg = getCONFIG();
@@ -917,25 +999,63 @@ class ParallelCoordinator {
         if (blankN >= 5 && !_loginStagnationHealRunning && Date.now() - _lastLoginStagnationHealTs >= 300000) {
           _loginStagnationHealRunning = true;
           _lastLoginStagnationHealTs = Date.now();
-          log(`[WORKER-${id}] Blank-page escalation: ${blankN} streak — triggering self-heal + 3-Ollama discussion (mirror cycle-cycle-manager.ts:2122)`, 'WARN', 'parallel');
+          log(`[WORKER-${id}] Blank-page escalation: ${blankN} streak — triggering 3-Ollama discussion → runtime verdict recovery (else code-patching self-heal) (mirror cycle-cycle-manager.ts:2122)`, 'WARN', 'parallel');
           try { require('./self-heal').pushSelfHealError?.(`blank_page: worker ${id} stuck on blank Flutter page (streak ${blankN}, bodyLen<=3000)`, 'parallel-coordinator'); } catch {}
+          // Wire the discussion's runtime verdict into an actionable recovery
+          // step (2026-11-29). A blank Flutter page is a runtime/network
+          // failure (bundle not mounting — net::ERR_ABORTED), NOT a code bug,
+          // so codegen patches cannot fix it. The discussion already diagnoses
+          // the right thing ("Restart Worker 2", "Clear cache and restart",
+          // "close BrowserContext", "rotate proxy") but the verdict was only
+          // logged. Now: if the discussion reaches quorum on a RUNTIME fix,
+          // execute it directly (restart BrowserContext / hard-reload / rotate
+          // proxy) via _executeRuntimeRecovery and SKIP code-patching. Only
+          // fall back to performSelfHeal when no runtime verdict was reached.
+          const runCodeHeal = () => {
+            try {
+              const selfHealMod = require('./self-heal');
+              const fullHeal = selfHealMod.performSelfHeal;
+              if (typeof fullHeal === 'function') {
+                Promise.resolve(fullHeal.call(selfHealMod, { skipRuntimeHeal: true, autoApply: true }))
+                  .catch((e: any) => log(`[PARALLEL] Blank-page self-heal error: ${e?.message || e}`, 'ERROR', 'parallel'))
+                  .finally(() => { _loginStagnationHealRunning = false; });
+              } else { _loginStagnationHealRunning = false; }
+            } catch (e: any) { _loginStagnationHealRunning = false; }
+          };
           try {
             const discussion = require('./self-heal-ollama-discussion');
             if (discussion?.runOllamaDiscussion) {
-              discussion.runOllamaDiscussion({ problem: `Worker ${id} is stuck on a blank Flutter page (streak ${blankN}) — the bundle isn't mounting (net::ERR_ABORTED?). Identify the root cause and propose ONE concrete runtime action.` })
-                .then((v: any) => { try { require('./self-heal').pushSelfHealError?.(`blank_page_discussion: ${v.summary}`, 'parallel-coordinator'); } catch {} })
-                .catch(() => {});
+              discussion.runOllamaDiscussion({ problem: `Worker ${id} is stuck on a blank Flutter page (streak ${blankN}) — the bundle isn't mounting (net::ERR_ABORTED?). Identify the root cause and propose ONE concrete runtime action (restart worker / reload page / rotate proxy).` })
+                .then(async (v: any) => {
+                  try { require('./self-heal').pushSelfHealError?.(`blank_page_discussion: ${v?.summary}`, 'parallel-coordinator'); } catch {}
+                  if (v && v.quorum && typeof v.proposedFix === 'string' && v.proposedFix) {
+                    try {
+                      const recovered = await this._executeRuntimeRecovery(worker, id, v.proposedFix);
+                      if (recovered && recovered.ok) {
+                        log(`[WORKER-${id}] Runtime verdict EXECUTED (${recovered.action}) — skipping code-patching self-heal. fix="${String(v.proposedFix).slice(0, 120)}" conf=${v.confidence}`, 'INFO', 'parallel');
+                        try { require('./self-heal').pushSelfHealError?.(`blank_page_recovered: runtime verdict (${recovered.action}) executed for worker ${id}`, 'parallel-coordinator'); } catch {}
+                        _loginStagnationHealRunning = false;
+                        return;
+                      }
+                      log(`[WORKER-${id}] Runtime verdict not actionable (fix="${String(v.proposedFix).slice(0, 120)}") — falling back to code-patching self-heal`, 'WARN', 'parallel');
+                    } catch (recErr: any) {
+                      log(`[WORKER-${id}] Runtime verdict execution failed: ${recErr?.message || recErr} — falling back to code-patching self-heal`, 'WARN', 'parallel');
+                    }
+                  } else if (v && v.quorum) {
+                    log(`[WORKER-${id}] Discussion reached quorum but proposed no runtime action — falling back to code-patching self-heal`, 'DEBUG', 'parallel');
+                  } else {
+                    log(`[WORKER-${id}] Discussion did not reach quorum — falling back to code-patching self-heal`, 'DEBUG', 'parallel');
+                  }
+                  runCodeHeal();
+                })
+                .catch((e: any) => { log(`[WORKER-${id}] Discussion error — falling back to code-patching self-heal: ${e?.message || e}`, 'WARN', 'parallel'); runCodeHeal(); });
+            } else {
+              runCodeHeal();
             }
-          } catch { /* discussion optional */ }
-          try {
-            const selfHealMod = require('./self-heal');
-            const fullHeal = selfHealMod.performSelfHeal;
-            if (typeof fullHeal === 'function') {
-              Promise.resolve(fullHeal.call(selfHealMod, { skipRuntimeHeal: true, autoApply: true }))
-                .catch((e: any) => log(`[PARALLEL] Blank-page self-heal error: ${e?.message || e}`, 'ERROR', 'parallel'))
-                .finally(() => { _loginStagnationHealRunning = false; });
-            } else { _loginStagnationHealRunning = false; }
-          } catch (e: any) { _loginStagnationHealRunning = false; }
+          } catch (e: any) {
+            log(`[WORKER-${id}] Discussion module unavailable — falling back to code-patching self-heal: ${e?.message || e}`, 'WARN', 'parallel');
+            runCodeHeal();
+          }
         }
       }
 
