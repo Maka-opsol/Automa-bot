@@ -171,6 +171,48 @@ BOT_PID=$!
 echo "[runner] Bot started (PID $BOT_PID)"
 echo "[runner] Bot PID: $BOT_PID" >> "$LOG_FILE"
 
+# ─── Log-size cap watcher (2026-11-29) ───────────────────────────────────
+# Background loop that keeps /tmp/mathu-logs/ from filling the runner disk
+# DURING a single 5.5h run. The bot is verbose (parallel workers × many log
+# lines) and Playwright traces are .zip files that can be MBs each; on a
+# self-hosted runner where /tmp persists, an unbounded bot-stdout.log or
+# traces dir is exactly what tips the disk over → "No space left on device"
+# → the runner's own _diag/Worker_*.log can't be written → runner crash.
+# The github-log-shipper already ships live logs to the bot-logs branch
+# every 5min, so truncating the LOCAL copy loses nothing. Self-terminates
+# when the bot process exits (kill -0 $BOT_PID fails).
+LOG_CAP_BYTES=419430400    # 400MB — truncate bot-stdout.log above this.
+LOG_KEEP_BYTES=104857600   # 100MB — keep the last 100MB after truncation.
+TRACE_CAP_COUNT=20         # keep only the 20 newest Playwright traces.
+SHOT_CAP_COUNT=50          # keep only the 50 newest screenshots.
+(
+  while kill -0 "$BOT_PID" 2>/dev/null; do
+    # Cap bot-stdout.log: tail -c + atomic mv so the bot's >> fd keeps writing.
+    sz=$(stat -c %s "$LOG_FILE" 2>/dev/null || echo 0)
+    if [[ "$sz" -gt "$LOG_CAP_BYTES" ]]; then
+      tail -c "$LOG_KEEP_BYTES" "$LOG_FILE" > "${LOG_FILE}.tail" 2>/dev/null \
+        && mv "${LOG_FILE}.tail" "$LOG_FILE" 2>/dev/null \
+        || rm -f "${LOG_FILE}.tail"
+      echo "[runner] Capped $LOG_FILE to last ${LOG_KEEP_BYTES} bytes (was ${sz})" >&2
+    fi
+    # Cap the traces dir to the newest TRACE_CAP_COUNT .zip files.
+    trace_dir="/tmp/mathu-logs/traces"
+    if [[ -d "$trace_dir" ]]; then
+      ls -t "$trace_dir"/*.zip 2>/dev/null | tail -n +$((TRACE_CAP_COUNT + 1)) \
+        | while read -r f; do rm -f "$f" 2>/dev/null || true; done
+    fi
+    # Cap the screenshots dir to the newest SHOT_CAP_COUNT .png files.
+    shot_dir="/tmp/mathu-logs/screenshots"
+    if [[ -d "$shot_dir" ]]; then
+      ls -t "$shot_dir"/*.png 2>/dev/null | tail -n +$((SHOT_CAP_COUNT + 1)) \
+        | while read -r f; do rm -f "$f" 2>/dev/null || true; done
+    fi
+    sleep 60
+  done
+) 2>>"$LOG_FILE" &
+LOG_CAP_PID=$!
+echo "[runner] Log-cap watcher started (PID $LOG_CAP_PID) — caps $LOG_FILE at 400MB→100MB, traces at 20, screenshots at 50" >> "$LOG_FILE"
+
 # ─── Step 7: Wait for initialization (max 120 seconds) ───
 echo "[runner] Waiting for bot to initialize (up to 120s)..."
 for i in $(seq 1 120); do
@@ -286,6 +328,7 @@ if kill -0 $BOT_PID 2>/dev/null; then
   kill -9 $BOT_PID 2>/dev/null || true
 fi
 
+kill $LOG_CAP_PID 2>/dev/null || true
 kill $XVFB_PID 2>/dev/null || true
 
 LOG_SIZE=$(stat -c%s "$LOG_FILE" 2>/dev/null || stat -f%z "$LOG_FILE" 2>/dev/null || echo 0)
