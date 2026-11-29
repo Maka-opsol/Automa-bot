@@ -83,11 +83,14 @@ jobs:
       #   Unhandled exception. System.IO.IOException: No space left on device
       #     : '/home/runner/actions-runner/cached/2.338.2/_diag/Worker_*.log'
       # This inline clean runs BEFORE checkout (the repo script isn't on
-      # disk yet) so checkout + setup always have room. The full
-      # scripts/runner-disk-cleanup.sh runs again after checkout. Everything
-      # here is best-effort (`|| true`) + only touches previous-run artifacts
-      # + runner diagnostics older than 1 day (keeps the current run's).
+      # disk yet) so checkout + setup always have room. The "Full disk
+      # cleanup" step below is ALSO inline (not dependent on a repo script)
+      # so a missing file can never fail the job. Everything here is best-
+      # effort (`set +e` + `continue-on-error` + `exit 0`) + only touches
+      # previous-run artifacts + runner diagnostics older than 1 day (keeps
+      # the current run's).
       - name: Pre-checkout disk cleanup
+        continue-on-error: true
         run: |
           set +e
           # Runner's own diagnostic logs — the #1 culprit.
@@ -103,19 +106,54 @@ jobs:
           sudo rm -rf /var/lib/apt/lists/* 2>/dev/null
           echo "Pre-checkout cleanup done. Disk now:"
           df -h / 2>/dev/null | tail -1 || true
+          exit 0
 
       # ─── Step 1: Check out the bot code ───
       - name: Checkout code
         uses: actions/checkout@v4
 
       # ─── Step 1.5: Full disk cleanup (2026-11-29) ─────────────────────
-      # Runs the repo's full cleanup script (caches, journal, _work/_temp,
-      # old _actions, stray traces/screenshots). Safe here — only previous-
-      # run artifacts are touched; the current checkout is untouched.
+      # INLINE (not calling a repo script) so a missing
+      # scripts/runner-disk-cleanup.sh can NEVER fail this step + block the
+      # bot — GitHub Actions runs `run:` blocks under `bash -e` (errexit),
+      # so an earlier version that did `chmod +x ./scripts/runner-disk-
+      # cleanup.sh` aborted the whole job with exit 1 when the new script
+      # wasn't pushed, which stopped the bot from running at all. This
+      # version cleans caches, journal, _work/_temp, old _actions, stray
+      # traces/screenshots + runner _diag logs directly. continue-on-error +
+      # set +e + exit 0: cleanup is best-effort, NEVER fatal. Safe here —
+      # only previous-run artifacts are touched; the current checkout is
+      # untouched.
       - name: Full disk cleanup
+        continue-on-error: true
         run: |
-          chmod +x ./scripts/runner-disk-cleanup.sh
-          bash ./scripts/runner-disk-cleanup.sh || true
+          set +e
+          # Caches (regenerated on demand).
+          sudo rm -rf /var/lib/apt/lists/* 2>/dev/null
+          rm -rf "${HOME}/.npm/_cacache" "${HOME}/.cache/pip" 2>/dev/null
+          # Playwright: keep chromium, drop firefox/webkit if present.
+          find "${HOME}/.cache/ms-playwright" -mindepth 1 -maxdepth 1 -type d \
+            ! -name 'chromium*' -exec rm -rf {} + 2>/dev/null
+          # Stray Playwright traces / screenshots anywhere under /tmp from
+          # prior runs (self-hosted /tmp persists).
+          find /tmp -maxdepth 3 -type f \( -name 'trace-*.zip' -o -name 'screenshot-*.png' \) \
+            -mtime +0 -delete 2>/dev/null
+          # Previous-run job temp + cached actions older than 7d.
+          rm -rf /home/runner/_work/_temp/* 2>/dev/null
+          find /home/runner/_work/_actions -mindepth 2 -maxdepth 2 -type d -mtime +7 \
+            -exec rm -rf {} + 2>/dev/null
+          # systemd journal → keep 2 days.
+          sudo journalctl --vacuum-time=2d 2>/dev/null
+          # Runner's own _diag logs (defensive — pre-checkout step already
+          # did these; redo in case anything was written since).
+          for d in /home/runner/actions-runner/_diag \
+                   /home/runner/actions-runner/cached/*/_diag \
+                   /home/runner/_diag; do
+            [ -d "$d" ] && find "$d" -maxdepth 1 -type f -name '*.log' -mtime +1 -delete 2>/dev/null
+          done
+          echo "Full cleanup done. Disk now:"
+          df -h / 2>/dev/null | tail -1
+          exit 0
 
       # Review-only aggregate baseline: no credentials or file contents.
       - name: Runner disk baseline
