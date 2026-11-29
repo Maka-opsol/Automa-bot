@@ -636,6 +636,23 @@ function pushSelfHealError(msg: string, source?: string) {
   } catch { /* non-critical */ }
 }
 
+/**
+ * Return the structured error buffer (msg, ts, source) — peek-only, does not
+ * drain. Added 2026-11-29 for the self-heal-supervisor: it surveys this buffer
+ * to detect + triage issues the improver (which only reads blackbox perf
+ * signals) never saw. getRecentErrors() returns a formatted string for the
+ * tribunal prompt; this returns the raw array so the supervisor can
+ * fingerprint + classify each error.
+ */
+function getSelfHealErrors(): Array<{ msg: string; ts: number; source?: string }> {
+  try {
+    // Age-prune first so callers never see stale entries.
+    const cutoff = Date.now() - ERROR_BUFFER_WINDOW_MS;
+    while (_errorBuffer.length > 0 && _errorBuffer[0].ts < cutoff) _errorBuffer.shift();
+    return _errorBuffer.slice();
+  } catch { return []; }
+}
+
 function getRecentErrors() {
   try {
     const stats = getProvidersStats().getStats();
@@ -2310,5 +2327,6 @@ module.exports = {
   setAcceptAnyFixSession,
   isAcceptAnyFixSession,
   pushSelfHealError,
+  getSelfHealErrors,
   _injectDependencies
 };
