@@ -313,6 +313,92 @@ if (!isParallelMode) {
       await parallelMod.start();
       log('[PARALLEL-ENTRY] ✅ Parallel coordinator started — bot is running', 'INFO', 'parallel-entry');
 
+      // ═══════════════════════════════════════════════════════════════════════
+      // BACKGROUND-TASK PARITY (2026-11-29) — render-free-plan.ts + hf-spaces.ts
+      // wire a stack of process-lifetime background loops that this entry (the
+      // GHA entry point) was missing. The bot ran on GitHub Actions WITHOUT
+      // these, silently losing: the self-heal supervisor (wired into the dead
+      // Render file only), live log shipping, model evolution, template-cache
+      // pruning, reflection/strategy schedulers, DB backups, + goal-aware
+      // feature invention. Each is guarded/optional so a missing module degrades
+      // gracefully. Mirrors render-free-plan.ts:465-525 + hf-spaces.ts:445-489.
+      // ═══════════════════════════════════════════════════════════════════════
+      // GitHub log shipper — pushes live logs to the bot-logs branch every 5 min.
+      try {
+        const githubShipper = require('./github-log-shipper');
+        githubShipper._injectDependencies?.({ logger: log, config: CONFIG });
+        if (typeof githubShipper.start === 'function') {
+          githubShipper.start();
+          log(`[PARALLEL-ENTRY] GitHub log shipper: ${githubShipper.getStatus?.()?.enabled ? 'enabled' : 'disabled (no GHLOGS_* env vars)'}`, 'INFO', 'parallel-entry');
+        }
+      } catch (e: any) { log(`[PARALLEL-ENTRY] GitHub log shipper start failed: ${e.message}`, 'WARN', 'parallel-entry'); }
+
+      // Self-heal supervisor — the bot's own supervisor. Surveys health every
+      // 5 min, triages, dispatches runtime/code fixes, verifies, ticks the
+      // backlog. Was wired into render-free-plan.ts only — dormant on GHA until now.
+      try {
+        const supervisor = require('./self-heal-supervisor');
+        supervisor._injectDependencies?.({ logger: log, config: CONFIG, database: container.get('database', { required: false }) });
+        if (typeof supervisor.start === 'function') {
+          supervisor.start();
+          log('[PARALLEL-ENTRY] Self-heal supervisor started (surveys/triages/dispatches/verifies every 5 min)', 'INFO', 'parallel-entry');
+        }
+      } catch (e: any) { log(`[PARALLEL-ENTRY] Self-heal supervisor start failed: ${e.message}`, 'WARN', 'parallel-entry'); }
+
+      // Goal-aware feature inventor — invents NEW features to advance the bot's
+      // stated goals (autonomy, throughput, reliability, adaptability, efficiency).
+      // Assesses goal gaps every 6h, generates a feature via the codegen tribunal,
+      // applies + observes + auto-rolls-back. New 2026-11-29.
+      try {
+        const inventor = require('./self-heal-feature-inventor');
+        inventor._injectDependencies?.({ logger: log, config: CONFIG, database: container.get('database', { required: false }) });
+        if (typeof inventor.start === 'function') {
+          inventor.start();
+          log('[PARALLEL-ENTRY] Goal-aware feature inventor started (invents features to advance stated goals every 6h)', 'INFO', 'parallel-entry');
+        }
+      } catch (e: any) { log(`[PARALLEL-ENTRY] Feature inventor start failed: ${e.message}`, 'WARN', 'parallel-entry'); }
+
+      // Model evolution (every 6h, first run after 5 min) — parity with hf-spaces.ts:472-473.
+      try {
+        const _dbEv = container.get('database', { required: false });
+        const _evolutionIntervalDays = parseInt(process.env.EVOLUTION_INTERVAL_DAYS || '30', 10);
+        let _evolving = false;
+        const _runEvolution = async () => {
+          if (_evolving) return;
+          try {
+            const row = _dbEv?.selectCalibration?.get?.('last_evolution_timestamp');
+            const lastRun = row ? parseInt(row.value, 10) : 0;
+            if ((Date.now() - lastRun) / 86400000 >= _evolutionIntervalDays) {
+              _evolving = true;
+              const modelEvolution = container.get('modelEvolutionAdvanced', { required: false });
+              if (modelEvolution) {
+                const result = await modelEvolution.evolveModelsAdvanced();
+                log(`[PARALLEL-ENTRY] Model evolution: ${result?.success ? 'success' : result?.message}`, 'INFO', 'parallel-entry');
+              }
+              _dbEv?.upsertCalibration?.run?.('last_evolution_timestamp', String(Date.now()), Date.now());
+            }
+          } catch (err: any) { log(`[PARALLEL-ENTRY] Model evolution failed: ${err.message}`, 'WARN', 'parallel-entry'); }
+          finally { _evolving = false; }
+        };
+        setTimeout(() => _runEvolution().catch(() => {}), 5 * 60 * 1000);
+        setInterval(() => _runEvolution().catch(() => {}), 6 * 60 * 60 * 1000).unref?.();
+        log('[PARALLEL-ENTRY] Model evolution scheduler started (every 6h)', 'INFO', 'parallel-entry');
+      } catch (e: any) { log(`[PARALLEL-ENTRY] Evolution scheduler setup failed: ${e.message}`, 'WARN', 'parallel-entry'); }
+
+      // Template-cache prune + reflection + strategy variants + DB backup —
+      // parity with hf-spaces.ts:475-489.
+      try {
+        const _dbPrune = container.get('database', { required: false });
+        if (typeof _dbPrune?.pruneTemplateCache === 'function') {
+          setTimeout(() => { try { _dbPrune.pruneTemplateCache(); } catch {} }, 3600000);
+          setInterval(() => { try { _dbPrune.pruneTemplateCache(); } catch {} }, 24 * 24 * 60 * 60 * 1000).unref?.();
+        }
+        container.get('reflection', { required: false })?.startReflectionScheduler?.();
+        container.get('strategyVariants', { required: false })?.runExperimentScheduler?.();
+        container.get('dbBackup', { required: false })?.startScheduledBackup?.();
+        log('[PARALLEL-ENTRY] Template-cache prune + reflection + strategy variants + DB backup schedulers started', 'INFO', 'parallel-entry');
+      } catch (e: any) { log(`[PARALLEL-ENTRY] Auxiliary schedulers setup failed: ${e.message}`, 'WARN', 'parallel-entry'); }
+
       // Keep the process alive
       log(`[PARALLEL-ENTRY] Bot running in parallel mode (${workerCount} workers). Press Ctrl+C to stop.`, 'INFO', 'parallel-entry');
 
