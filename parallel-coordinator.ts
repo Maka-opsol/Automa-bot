@@ -889,10 +889,12 @@ class ParallelCoordinator {
     const cfg = getCONFIG();
     const email: string = (typeof cfg.getMicrosoftEmail === 'function' ? cfg.getMicrosoftEmail() : '') || cfg.MICROSOFT_EMAIL || '';
     const password: string = (typeof cfg.getMicrosoftPassword === 'function' ? cfg.getMicrosoftPassword() : '') || cfg.MICROSOFT_PASSWORD || '';
-    const maxSteps = 8;
+    const maxSteps = 16; // 2026-11-29: was 8 — bumped to fit the sign-in-stuck context-relaunch recovery below (2 relaunches × ~3 steps each).
     // Track repeated sign-in clicks: if the page does not advance after the click,
-    // escalate to a DOM text-selector click, then give up (hand back to worker loop).
+    // escalate to a DOM text-selector click, then — if still stuck — relaunch the
+    // worker's browser context (clears auth/session state) before giving up.
     let signInAttempts = 0;
+    let signInRelaunches = 0; // cap sign-in-stuck context relaunches (recovery) at 2.
 
     // Give the page a moment to reach DOMContentLoaded before the first
     // screenshot. The 'no recognizable login state at step 0' warnings happen
@@ -1116,7 +1118,48 @@ class ParallelCoordinator {
           } else {
             log(`[WORKER-${id}] Vision login: sign-in click did not navigate (attempt ${signInAttempts})`, 'WARN', 'parallel');
             if (signInAttempts >= 4) {
-              log(`[WORKER-${id}] Vision login: sign-in stuck after ${signInAttempts} attempts — handing back to worker loop`, 'WARN', 'parallel');
+              // RECOVERY (2026-11-29): the old code just `return false` here → the
+              // worker loop re-entered _visionLogin on the SAME stuck page → an
+              // infinite blank-page loop (your log's "Blank-page escalation: streak 34"
+              // — the sign-in click never triggered the OAuth redirect, the page stayed
+              // on the login screen, every screenshot was blank, self-heal fired at 18
+              // blanks but had no fix action for "sign-in stuck"). Instead, relaunch
+              // the worker's browser context: close page+context (clears the corrupted
+              // auth/session state + cookies blocking the OAuth redirect), recreate a
+              // fresh context+page (mirrors _createWorker: 1280x800 viewport, the
+              // fingerprint/pdf.js-mitigation spoof init script, default timeouts),
+              // re-navigate to APP_URL, reset signInAttempts, and retry. Capped at 2
+              // relaunches per _visionLogin call so a genuinely-broken sign-in still
+              // falls through to the worker loop + supervisor after exhausting recovery.
+              if (signInRelaunches < 2) {
+                signInRelaunches++;
+                log(`[WORKER-${id}] Vision login: sign-in stuck after ${signInAttempts} attempts — relaunching worker context ${signInRelaunches}/2 (clears auth/session/cookies → fresh Flutter load)`, 'WARN', 'parallel');
+                try {
+                  try { await worker.page?.close?.().catch(() => {}); } catch {}
+                  try { await worker.context?.close?.().catch(() => {}); } catch {}
+                  const context = await this.browser.newContext({
+                    viewport: { width: 1280, height: 800 },
+                    userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+                  });
+                  const page = await context.newPage();
+                  // Fingerprint/pdf.js-mitigation spoof init script — without it
+                  // headless Chromium advertises the Chrome PDF Plugin, the site
+                  // skips pdf.js, and the Flutter app throws "pdfjsLib is not
+                  // defined" before the <canvas> is created (the blank-page loop).
+                  try { const spoof = this.browserManager?.getFingerprintSpoofScript?.(); if (spoof) await page.addInitScript(spoof); } catch {}
+                  page.setDefaultTimeout(30000);
+                  page.setDefaultNavigationTimeout(120000);
+                  worker.context = context;
+                  worker.page = page;
+                  await page.goto(cfg.APP_URL, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+                } catch (relaunchErr: any) {
+                  log(`[WORKER-${id}] Vision login: context relaunch failed: ${relaunchErr?.message || relaunchErr}`, 'ERROR', 'parallel');
+                }
+                signInAttempts = 0;
+                continue;
+              }
+              log(`[WORKER-${id}] Vision login: sign-in stuck after ${signInAttempts} attempts + ${signInRelaunches} context relaunches — handing back to worker loop`, 'WARN', 'parallel');
+              try { require('./self-heal').pushSelfHealError?.(`sign_in_stuck: worker ${id} — OAuth redirect did not fire after ${signInAttempts} clicks + ${signInRelaunches} context relaunches (blank-page root cause)`, 'parallel-coordinator'); } catch {}
               return false;
             }
           }
