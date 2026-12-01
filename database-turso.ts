@@ -198,6 +198,57 @@ async function _exec(sql: string, params: any[] = []): Promise<boolean> {
   return false;
 }
 
+// ─── patch_history REMOTE schema migration (2026-12-01) ─────────────────────
+// The remote Turso patch_history table may have been created by an older schema
+// lacking the `id` and/or `stages_json` columns. CREATE TABLE IF NOT EXISTS
+// (initTursoSchema below) is a no-op against an existing table, so it never
+// added the missing columns → every syncToTurso INSERT failed with
+// "SQLite input error: no such column: id (at offset 56)" → "Turso HTTP 400" +
+// "github_push: unknown — Commit was not confirmed". Mirrors the LOCAL migration
+// in pullFromTurso (~line 636) but for the REMOTE table. Runs once per process
+// (gated by _patchHistorySchemaEnsured) + is idempotent.
+let _patchHistorySchemaEnsured = false;
+
+async function _ensureTursoPatchHistorySchema(): Promise<void> {
+  if (_patchHistorySchemaEnsured) return;
+  try {
+    const result = await _query('PRAGMA table_info(patch_history)');
+    const rows: any[] = (result?.rows as any[]) || [];
+    const names = new Set(rows.map((r: any) => String(r?.name || '').toLowerCase()));
+    const want: Array<[string, string]> = [
+      ['id', 'INTEGER'], ['timestamp', 'INTEGER'], ['description', 'TEXT'],
+      ['file', 'TEXT'], ['patch', 'TEXT'], ['status', 'TEXT'],
+      ['applied_at', 'INTEGER'], ['branch', 'TEXT'], ['stages_json', 'TEXT'],
+    ];
+    let added = 0;
+    for (const [col, type] of want) {
+      if (!names.has(col.toLowerCase())) {
+        // SQLite has no IF NOT EXISTS for ADD COLUMN, but we checked above, so
+        // this is safe. ALTER TABLE ADD COLUMN is the only way to add a column
+        // to an existing table (CREATE TABLE IF NOT EXISTS won't alter it).
+        const ok = await _exec(`ALTER TABLE patch_history ADD COLUMN ${col} ${type}`);
+        _getLog()(ok ? `Turso migration: added missing column ${col} ${type} to patch_history`
+                     : `Turso migration: could not add ${col} to patch_history (continuing)`,
+          ok ? 'INFO' : 'WARN');
+        if (ok) added++;
+      }
+    }
+    // Unique index on id so INSERT OR REPLACE dedups by id (without it, REPLACE
+    // has no conflict target + rows duplicate on every sync). IF NOT EXISTS safe.
+    if (added > 0 || !names.has('id')) {
+      await _exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_patch_history_id ON patch_history(id)');
+      // Clear pre-migration rows lacking an id (superseded by synced rows w/ ids).
+      await _exec('DELETE FROM patch_history WHERE id IS NULL');
+    }
+    _patchHistorySchemaEnsured = true;
+    if (added > 0) _getLog()(`Turso patch_history schema ensured (${added} column(s) added)`, 'INFO');
+  } catch (e: any) {
+    _getLog()(`Turso patch_history schema check failed: ${e?.message || e}`, 'WARN');
+    // Don't flip the flag — retry on next sync. Non-fatal: the INSERT will
+    // still fail loudly (logged in the sync block) but won't crash the bot.
+  }
+}
+
 // ─── Schema Initialization ──────────────────────────────────────────────────
 
 async function initTursoSchema(): Promise<void> {
@@ -885,6 +936,12 @@ async function syncToTurso(): Promise<{ synced: number; errors: number }> {
     // keyed by id so rows are updated (not duplicated) on each sync.
     // Cap at 500 most recent rows to avoid pushing megabytes of patch source
     // every 120s — only the latest patches are relevant for cross-deploy history.
+    // v2 (2026-12-01): ensure the REMOTE patch_history schema has id +
+    // stages_json before INSERT. Without this the INSERT fails with
+    // "no such column: id (at offset 56)" → Turso HTTP 400 → github_push unknown.
+    if (!_patchHistorySchemaEnsured) {
+      await _ensureTursoPatchHistorySchema();
+    }
     try {
       const patches = db.db?.prepare('SELECT * FROM patch_history ORDER BY timestamp DESC LIMIT 500')?.all() || [];
       if (patches.length > 0) {
