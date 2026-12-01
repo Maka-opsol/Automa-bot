@@ -26,10 +26,14 @@ function getAuditPatchContent() { return _deps.sandboxExecutor?.auditPatchConten
 
 // ─── Keyword Pre-Filter ───
 // These are patterns that are obviously malicious regardless of context.
+// NOTE (2026-12-01): `'process.env'` was REMOVED — it is a legitimate, pervasive
+// pattern (the bot reads config from process.env everywhere) + banning it
+// blocked safe patches that added a new process.env read. The specific dangerous
+// env variants (process.env.HOME/USER/PATH) remain in EXTENDED_FORBIDDEN_KEYWORDS,
+// and secret-exfiltration patterns are caught by dangerous_pattern_scan.
 const FORBIDDEN_KEYWORDS = [
   'child_process', 'exec(', 'spawn(', 'eval(', 'Function(',
   'require("fs")', "require('fs')", 'fs.readFile', 'fs.writeFile', 'fs.unlink',
-  'process.env',
   'atob(', 'btoa(',
 ];
 
@@ -52,9 +56,13 @@ const EXTENDED_FORBIDDEN_KEYWORDS = [
   'process.exit(', 'process.kill(', 'process.disconnect(',
   // Module cache poisoning
   'delete require.cache',
-  // Timer bombs
-  'setInterval(', 'setTimeout(.*\d{6,}',
-  // Environment access
+  // Timer bombs: broad `setInterval(` + the literal `'setTimeout(.*\d{6,}'`
+  // were REMOVED (2026-12-01) — `setInterval(` blocked every legitimate
+  // periodic timer (the bot uses setInterval widely), and the setTimeout entry
+  // was broken anyway (scan uses String.includes, not regex, so `\d{6,}` was
+  // matched literally + never fired). Long-interval timer-bombs are caught by
+  // the regex-based dangerous_pattern_scan stage, not this string scan.
+  // Environment access: keep specific dangerous path-discovery variants only.
   'process.env.HOME', 'process.env.USER', 'process.env.PATH',
 ];
 
@@ -726,16 +734,16 @@ async function auditPatchWithTribunal(patchText: any, signal: any, options?: { i
       reason = 'Ollama auditor unavailable: no verdict returned (config missing, or auditPatchWithAI threw + was swallowed)';
       failureKind = 'mechanism';
     } else if (requiredOllama.provider !== 'ollama') {
-      reason = `Ollama auditor misconfigured: provider resolved to '${requiredOllama.provider}' (expected 'ollama')`;
+      reason = "Ollama auditor misconfigured: provider resolved to '" + requiredOllama.provider + "' (expected 'ollama')";
       failureKind = 'mechanism';
     } else if (requiredOllama.skipped) {
-      reason = `Ollama auditor skipped — infrastructure failure (${requiredOllama.skip_reason || 'rate-limit / network / parse error'})`;
+      reason = 'Ollama auditor skipped — infrastructure failure (' + (requiredOllama.skip_reason || 'rate-limit / network / parse error') + ')';
       failureKind = 'mechanism';
     } else {
       // is_safe !== true AND not skipped AND provider is ollama → the auditor
       // actually ran and returned a real verdict that was unsafe. This is a
       // genuine DENIAL, not a mechanism failure.
-      reason = `Ollama auditor DENIED the patch — voted unsafe${requiredOllama.reason ? ': ' + requiredOllama.reason : ''}`;
+      reason = 'Ollama auditor DENIED the patch — voted unsafe' + (requiredOllama.reason ? ': ' + requiredOllama.reason : '');
       failureKind = 'denied';
     }
     return { safe: false, is_safe: false, reason, failureKind, votes: requiredOllama?.votes || [], skipped: requiredOllama?.skipped || [] };
