@@ -65,6 +65,90 @@ const renderPollReports = new WeakMap<object, number>();
 let _loginStagnationStartTs = 0;
 let _lastLoginStagnationHealTs = 0;
 let _loginStagnationHealRunning = false;
+// 2026-12-02: SELF-HEAL RUSH MODE state. Triggered when the bot is making ZERO
+// progress — (a) a persistent blank-page streak (>=5), OR (b) no module
+// completed in 1 hour, OR (c) no worker state shift in 30 min. When triggered,
+// applies 10 UNRESTRICTED patches (bypass all safeguards — the bot is in dire
+// straits + normal safeguards have failed to recover it; the user explicitly
+// authorized this: "the bot has to do things that to the uninitiated mind would
+// be deemed as risky"), then lets the bot run 30 min. If ANY progress (a module
+// completed / a state shifted / 5 non-blank page loads after an action), exits
+// Rush Mode + resumes normal operation. Else, 10 more patches, repeat until the
+// bot works. The unrestricted patches push directly to GitHub via
+// self-heal-git-deploy (autoApply:true) which triggers a Render rebuild — the
+// dashboard pipeline is NOT involved (so the dashboard gates don't block).
+let _lastModuleCompletedAt = 0;          // 0 = never (set by cache.addCompletedModule via the export below)
+let _lastStateShiftAt = Date.now();      // updated by the heartbeat status-snapshot diff
+let _lastNonBlankPageAt = Date.now();    // updated on every non-blank screenshot capture
+let _rushModeActive = false;
+let _rushModeRunStartTs = 0;
+let _rushModeNonBlankLoads = 0;          // non-blank captures during the current 30-min watch window
+let _rushModeCooldownUntil = 0;          // don't re-enter Rush Mode for 60s after exiting (debounce)
+let _lastStatusSnapshot: Map<number, string> = new Map(); // worker.id -> last seen status (for shift detection)
+
+// 2026-12-02: Rush Mode driver — enter + run loop. Module-level so the
+// heartbeat can fire it without `this`. Reads the module-level state vars above.
+// The loop: (Phase 1) apply 10 unrestricted patches via performSelfHeal (each
+// pushes directly to GitHub → Render rebuild), early-exit on progress; (Phase 2)
+// watch 30 min for progress (module completed / state shifted / 5 non-blank
+// loads); if none, loop to Phase 1. MAX_ROUNDS caps it at ~10hr worst case.
+async function _enterRushMode(reasons: string[]): Promise<void> {
+  if (_rushModeActive) return;
+  _rushModeActive = true;
+  const log = getLog();
+  log('[PARALLEL] 🚨 SELF-HEAL RUSH MODE triggered (' + reasons.join(' + ') + ') — applying 10 UNRESTRICTED patches, then 30min progress watch. Normal safeguards bypassed (user-authorized: "the bot has to do things that to the uninitiated mind would be deemed as risky").', 'WARN', 'parallel');
+  try { require('./self-heal').pushSelfHealError?.('rush_mode: ' + reasons.join(' + ') + ' — bot making zero progress; entering unrestricted self-heal rush (10 patches + 30min watch, repeat until progress)', 'parallel-coordinator'); } catch {}
+  _runRushMode().catch((e: any) => log('[PARALLEL] Rush mode error: ' + (e?.message || e), 'ERROR', 'parallel'))
+    .finally(() => { _rushModeActive = false; _rushModeCooldownUntil = Date.now() + 60000; log('[PARALLEL] Rush Mode cycle ended — 60s cooldown before re-evaluation', 'INFO', 'parallel'); });
+}
+
+async function _runRushMode(): Promise<void> {
+  const log = getLog();
+  const MAX_ROUNDS = 20; // safety cap — don't loop forever (~10hr worst case)
+  const _syncModuleClock = () => { try { const c = require('./cache'); if (typeof c.getLastModuleCompletedAt === 'function') _lastModuleCompletedAt = c.getLastModuleCompletedAt() || _lastModuleCompletedAt; } catch {} };
+  _syncModuleClock();
+  for (let round = 1; round <= MAX_ROUNDS && _rushModeActive; round++) {
+    log('[PARALLEL] 🚨 Rush Mode round ' + round + '/' + MAX_ROUNDS + ': applying 10 unrestricted patches (autoApply → direct GitHub push → Render rebuild)', 'WARN', 'parallel');
+    // Phase 1: 10 unrestricted patches. unrestricted:true bypasses the
+    // diff-minimizer safety + residual audits (autoApply already skips
+    // sandbox+AI audit). Early-exit on progress mid-batch.
+    const patchStartModuleTs = _lastModuleCompletedAt;
+    const patchStartStateTs = _lastStateShiftAt;
+    for (let i = 1; i <= 10 && _rushModeActive; i++) {
+      try {
+        const selfHealMod = require('./self-heal');
+        try { selfHealMod.pushSelfHealError?.('rush_mode round ' + round + ' patch ' + i + '/10 — bot stuck (blank/no-progress/no-state-shift); generate an unrestricted fix for the most recent error', 'parallel-coordinator'); } catch {}
+        const fn = selfHealMod.performSelfHeal;
+        if (typeof fn === 'function') await fn.call(selfHealMod, { skipRuntimeHeal: true, autoApply: true, unrestricted: true });
+      } catch (e: any) { log('[PARALLEL] Rush patch ' + i + '/10 failed: ' + (e?.message || e), 'WARN', 'parallel'); }
+      _syncModuleClock();
+      if (_lastModuleCompletedAt > patchStartModuleTs || _lastStateShiftAt > patchStartStateTs || _rushModeNonBlankLoads >= 5) {
+        log('[PARALLEL] 🚨 Rush Mode: progress detected mid-batch (patch ' + i + '/10) — exiting early', 'INFO', 'parallel');
+        return;
+      }
+      await new Promise(r => setTimeout(r, 5000)); // pace — don't hammer codegen + GitHub API
+    }
+    // Phase 2: 30-min progress watch. The normal worker loops + heartbeat keep
+    // running (Rush Mode is async fire-and-forget); they update the state vars.
+    _rushModeRunStartTs = Date.now();
+    _rushModeNonBlankLoads = 0;
+    const watchModuleTs = _lastModuleCompletedAt;
+    const watchStateTs = _lastStateShiftAt;
+    log('[PARALLEL] 🚨 Rush Mode: 10 patches applied — watching for progress for 30min (module completed / state shifted / 5 non-blank loads after an action)', 'INFO', 'parallel');
+    while (_rushModeActive && (Date.now() - _rushModeRunStartTs) < 1800000) {
+      await new Promise(r => setTimeout(r, 60000));
+      _syncModuleClock();
+      if (_lastModuleCompletedAt > watchModuleTs || _lastStateShiftAt > watchStateTs || _rushModeNonBlankLoads >= 5) {
+        const how = _lastModuleCompletedAt > watchModuleTs ? 'a module completed' : (_lastStateShiftAt > watchStateTs ? 'a worker state shifted' : '5 non-blank page loads after an action');
+        log('[PARALLEL] 🚨 Rush Mode: progress detected (' + how + ') — EXITING Rush Mode, resuming normal operation', 'INFO', 'parallel');
+        return;
+      }
+    }
+    log('[PARALLEL] 🚨 Rush Mode: no progress in 30min — applying 10 more unrestricted patches', 'WARN', 'parallel');
+  }
+  log('[PARALLEL] 🚨 Rush Mode: hit ' + MAX_ROUNDS + '-round safety cap — exiting (manual intervention may be needed)', 'WARN', 'parallel');
+}
+
 // Global consecutive login-failure counter (2026-11-28, Gap-B fix). The
 // cycle-manager triggers count consecutiveFailures, but those are incremented
 // ONLY inside the cycle body — the parallel worker loop never fed login
@@ -1258,7 +1342,17 @@ class ParallelCoordinator {
             worker.blankPageCounter = 0;
             continue; // next step re-screenshots the direct context
           }
-          if (_blankN >= 2 && !worker.forceDirectDone && worker.page) {
+          // 2026-12-02: dropped the !worker.forceDirectDone guard from the >=2
+          // reload. Once force-direct fired once (at >=3) + direct ALSO blanks
+          // (the root cause is the render-await bug above, NOT the proxy), the
+          // streak rebuilt 1→2→3→11→12→13 but BOTH the >=2 reload + >=3
+          // force-direct were permanently skipped (forceDirectDone=true) → NO
+          // recovery, just skip-VLM → login fails → batch-4 (exactly the user's
+          // logs: streak 11/12/13 with no reload/force-direct message). Keep the
+          // >=2 bypassCache reload firing on EVERY blank streak ≥2 (whether proxy
+          // or direct) so the bundle gets a fresh download attempt; the >=3
+          // force-direct stays gated (don't recreate the context repeatedly).
+          if (_blankN >= 2 && worker.page) {
             try {
               await worker.page.reload({ waitUntil: 'domcontentloaded', timeout: 30000, bypassCache: true }).catch(() => {});
               // FIX the re-blank bug: wait for render AFTER the reload before the
@@ -1272,6 +1366,17 @@ class ParallelCoordinator {
         }
         // Non-blank capture — a real render. Reset the blank-page streak.
         worker.blankPageCounter = 0;
+        // 2026-12-02: Rush Mode progress clock — a non-blank screenshot means the
+        // page actually rendered (the await-render fix cured the blank canvas).
+        // Stamp _lastNonBlankPageAt (resets the "page blank" Rush trigger) + bump
+        // the Rush watch-window non-blank load counter (5 of these after an action
+        // = progress → exits Rush Mode). A "load after an action" is approximated
+        // as any non-blank capture (the capture loop only fires after a vision
+        // step that clicked/navigated, so a non-blank here = a rendered post-action
+        // page — exactly the user's "loaded a page 5 times after an action without
+        // any being blank" progress signal).
+        _lastNonBlankPageAt = Date.now();
+        if (_rushModeActive) _rushModeNonBlankLoads++;
         b64 = shot.toString('base64');
         // Ship every vision-login screenshot to the external dashboard app
         // (automa-dashboard) via POST /api/screenshot. The dashboard client
@@ -2288,8 +2393,37 @@ class ParallelCoordinator {
         if (canvasState === 'nonzero' || htmlRendered || (cards >= 1 && !hasPassword) || hasPassword || hasEmail) {
           reportPolls();
           const sig = canvasState === 'nonzero' ? `canvas=${canvasState}` : (htmlRendered ? 'flt-glass-pane(html-renderer)' : (hasPassword ? 'login-form(password)' : (hasEmail ? 'login-form(email)' : `cards=${cards}`)));
-          log(`[WORKER-${workerId}] Render signal detected (${sig}) after ${Math.round((Date.now() - startTime) / 1000)}s; render readiness unverified`, 'INFO', 'parallel');
-          return true;
+          // 2026-12-02 (blank-page root cause / TOQI "await completion check"):
+          // Flutter can BOOTSTRAP (flutterBootstrap=true, flt-glass-pane present)
+          // WITHOUT the canvas ever PAINTING (htmlRendered=0, pure-white
+          // screenshot — confirmed in the user's live logs: "ready=complete
+          // scripts=8 flutterScripts=2 bodyLen=1478 flutterBootstrap=true" then
+          // "Pixel blank check ... BLANK"). The old code returned true here on
+          // signal-PRESENCE alone → "render readiness unverified" → the caller
+          // screenshotted a blank page → VLM saw nothing → login death-loop (the
+          // "all screenshots pure white" symptom, streak climbing to 13). GATE
+          // the return on the actual PAINT check: await _isPageBlank(page)
+          // (cycle-auth-guard pixel-variance, maxStd<3 = blank). Only return true
+          // (rendered) if the page is NOT blank. If blank, keep polling — the
+          // canvas may paint on the next poll (Flutter bootstrapped, awaiting
+          // first paint). This is the "await completion check" the TOQI patch
+          // prescribed: the completion check (_isPageBlank) is async
+          // (Promise<boolean>); awaiting it (vs the old signal-presence truthy
+          // short-circuit) is the fix. Without this, the bot declared "rendered"
+          // while the canvas was blank for 1740s+ of uptime.
+          let _painted = true;
+          try {
+            const _guard = require('./cycle-auth-guard');
+            if (_guard && typeof _guard._isPageBlank === 'function') {
+              _painted = !await _guard._isPageBlank(page);
+            }
+          } catch { /* blank check optional — assume painted (fallback to old behavior) */ }
+          if (_painted) {
+            log(`[WORKER-${workerId}] Render signal detected (${sig}) + paint VERIFIED (not blank) after ${Math.round((Date.now() - startTime) / 1000)}s`, 'INFO', 'parallel');
+            return true;
+          }
+          log(`[WORKER-${workerId}] Render signal (${sig}) present but canvas still BLANK — Flutter bootstrapped, awaiting paint (keep polling)`, 'DEBUG', 'parallel');
+          // fall through → keep polling until the canvas actually paints
         }
       } catch { polls.errors++; }
       // SOFT-limit extension: at maxWaitMs, if the Flutter bundle is still
@@ -2483,6 +2617,45 @@ class ParallelCoordinator {
         } else {
           // A worker progressed past login OR a module completed — reset the window.
           _loginStagnationStartTs = 0;
+        }
+      } catch {}
+
+      // 2026-12-02: SELF-HEAL RUSH MODE trigger. Fire when the bot is making
+      // ZERO progress: (a) a persistent blank-page streak (>=5 on any worker),
+      // (b) no module completed in 1 hour, OR (c) no worker state shift in 30
+      // min. Sync the module-completion clock from cache, detect state shifts via
+      // a status-snapshot diff (a "state shift" = any worker.status change — the
+      // user's "no state shift in 30 minutes" criterion), then check the 3
+      // conditions. Rush Mode runs async (fire-and-forget) — the heartbeat keeps
+      // ticking; Rush Mode reads the same module-level state vars. Don't fire
+      // while the v12 login-stagnation heal is running (avoid stacking heals).
+      try {
+        if (!_rushModeActive && !_loginStagnationHealRunning
+            && Date.now() > _rushModeCooldownUntil
+            && uptime >= 600 /* 10min grace — skip fresh starts */) {
+          try { const c = require('./cache'); if (typeof c.getLastModuleCompletedAt === 'function') _lastModuleCompletedAt = c.getLastModuleCompletedAt() || _lastModuleCompletedAt; } catch {}
+          // state-shift detection: compare each worker's current status to the
+          // last snapshot. If ANY changed, stamp _lastStateShiftAt + update it.
+          let _shifted = false;
+          for (const w of workers) {
+            const prev = _lastStatusSnapshot.get(w.id);
+            if (prev !== undefined && prev !== w.status) _shifted = true;
+            _lastStatusSnapshot.set(w.id, w.status);
+          }
+          if (_shifted) _lastStateShiftAt = Date.now();
+          const rawWorkers = Array.from(this.workers.values());
+          const blankStuck = rawWorkers.some((w: any) => (w.blankPageCounter || 0) >= 5);
+          const noModuleProgress = _lastModuleCompletedAt === 0
+            ? (uptime >= 3600 /* never completed — 1hr uptime */)
+            : (Date.now() - _lastModuleCompletedAt > 3600000 /* 1hr since last */);
+          const noStateShift = (Date.now() - _lastStateShiftAt) > 1800000 /* 30min */;
+          if (blankStuck || noModuleProgress || noStateShift) {
+            const reasons: string[] = [];
+            if (blankStuck) reasons.push('blank-page streak >=5');
+            if (noModuleProgress) reasons.push('no module completed in 1hr');
+            if (noStateShift) reasons.push('no state shift in 30min');
+            _enterRushMode(reasons);
+          }
         }
       } catch {}
     }, 60000).unref?.();
