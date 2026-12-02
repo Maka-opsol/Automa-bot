@@ -155,7 +155,18 @@ async function saveSession(storage: any) {
   } catch (err: any) { logError('Failed to save session', err); try { fs.unlinkSync(tmpFile); } catch {} return false; }
 }
 
-function addCompletedModule(moduleName: any) { 
+// 2026-12-02: Rush Mode trigger source — the timestamp of the most recent
+// module completion. Read by parallel-coordinator's heartbeat to detect "no
+// module completed in 1 hour" (a Self-heal Rush Mode trigger condition). Lives
+// here (not in parallel-coordinator) because completion is detected in
+// cycle-module-tracking.ts → _deps.cache.addCompletedModule (this function).
+// Exported via getLastModuleCompletedAt() (a live getter — the module.exports
+// object captures values at load time, so a bare `_lastModuleCompletedAt` export
+// would freeze at 0).
+let _lastModuleCompletedAt = 0;
+function getLastModuleCompletedAt() { return _lastModuleCompletedAt; }
+
+function addCompletedModule(moduleName: any) {
   if (!moduleName || typeof moduleName !== 'string') { log('Invalid module name for completion', 'WARN', 'cache'); return false; }
   const sanitizedName = moduleName.trim().substring(0, 500);
   if (!sanitizedName) { log('Empty module name after sanitization', 'WARN', 'cache'); return false; }
@@ -165,6 +176,10 @@ function addCompletedModule(moduleName: any) {
     if (_deps.unifiedDb) {
       _deps.unifiedDb.saveModule(sanitizedName).catch(() => {});
     }
+    // 2026-12-02: stamp the Rush Mode progress clock — a module completing is
+    // the strongest "the bot is making progress" signal (resets the 1-hour
+    // no-progress Rush trigger + exits an active Rush Mode watch window).
+    _lastModuleCompletedAt = Date.now();
     log(`Marked module as completed: "${sanitizedName.substring(0, 50)}..."`, 'INFO', 'cache'); return true;
   } catch (err: any) { logError('Failed to save completed module', err, { moduleName: sanitizedName.substring(0, 50) }); return false; }
 }
@@ -217,6 +232,7 @@ module.exports = {
   loadSession,
   saveSession,
   addCompletedModule,
+  getLastModuleCompletedAt,
   isModuleCompleted,
   loadCompletedModules,
   loadCompletedModulesAsync,
