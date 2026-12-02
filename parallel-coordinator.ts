@@ -1,4 +1,4 @@
-// ═══════════════════════════════════════════════════════════════════════
+/ ═══════════════════════════════════════════════════════════════════════
 // Parallel Browser Coordinator v2 — task-based distribution
 // ═══════════════════════════════════════════════════════════════════════
 //
@@ -506,32 +506,90 @@ class ParallelCoordinator {
           // the bot diagnoses + attempts a fix long before the 20-min v12
           // stagnation backstop below. Cooldown 5 min. Reset on any success.
           if (_globalLoginFailures >= 8 && !_loginStagnationHealRunning
-              && Date.now() - _lastLoginStagnationHealTs >= 300000 /* 5-min cooldown */) {
+              && Date.now() - _lastLoginStagnationHealTs >= 360000 /* 6-min cooldown, aligned with supervisor */) {
             _loginStagnationHealRunning = true;
             _lastLoginStagnationHealTs = Date.now();
             log('[PARALLEL] ' + _globalLoginFailures + ' consecutive login failures — triggering self-heal + 3-Ollama discussion (login-stuck is invisible to the cycle-manager triggers)', 'WARN', 'parallel');
             try { require('./self-heal').pushSelfHealError?.('login_stuck: ' + _globalLoginFailures + ' consecutive login failures across workers — app not mounting / credentials not typed', 'parallel-coordinator'); } catch {}
+            // v2 (2026-12-01): wire the discussion quorum → _executeRuntimeRecovery,
+            // mirroring the blank-page pattern at ~:1027. Previously this path
+            // only LOGGED the verdict (pushSelfHealError) + then ran the code-
+            // patch tribunal (which can't fix a runtime/OAuth/blank-page problem),
+            // so the bot stayed stuck for hours despite the discussion agreeing
+            // on a fix like "Restart the Playwright workers". Now: on quorum,
+            // EXECUTE the proposed fix on EVERY stuck worker; only fall back to
+            // code-patching if recovery fails or no actionable fix was proposed.
+            const runCodeHeal = () => {
+              try {
+                const selfHealMod = require('./self-heal');
+                const fullHeal = selfHealMod.performSelfHeal;
+                if (typeof fullHeal === 'function') {
+                  // skipRuntimeHeal:true — the runtime fast-pass always "succeeds"
+                  // (cache flush counts gc() as success) and would gate the
+                  // code-patch tribunal. Mirror cycle-cycle-manager.ts:4962.
+                  Promise.resolve(fullHeal.call(selfHealMod, { skipRuntimeHeal: true, autoApply: true }))
+                    .catch((e: any) => log('[PARALLEL] Login-stuck self-heal error: ' + (e?.message || e), 'ERROR', 'parallel'))
+                    .finally(() => { _loginStagnationHealRunning = false; });
+                } else { _loginStagnationHealRunning = false; }
+              } catch (e: any) { _loginStagnationHealRunning = false; log('[PARALLEL] Login-stuck self-heal require failed: ' + (e?.message || e), 'ERROR', 'parallel'); }
+            };
             try {
               const discussion = require('./self-heal-ollama-discussion');
               if (discussion?.runOllamaDiscussion) {
                 discussion.runOllamaDiscussion({
-                  problem: _globalLoginFailures + ' consecutive login failures — the bot cannot get past the login page. Identify the root cause (Flutter app not mounting? OAuth redirect not detected? VLM not finding the email/password field? proxy blocking the bundle?) and propose ONE concrete runtime action to recover.',
-                }).then((v: any) => { try { require('./self-heal').pushSelfHealError?.('login_stuck_discussion: ' + v.summary, 'parallel-coordinator'); } catch {} })
-                  .catch(() => {});
+                  problem: _globalLoginFailures + ' consecutive login failures — the bot cannot get past the login page. Identify the root cause (Flutter app not mounting? OAuth redirect not detected? VLM not finding the email/password field? proxy blocking the bundle?) and propose ONE concrete runtime action to recover (restart worker / reload page / rotate proxy).',
+                }).then(async (v: any) => {
+                    try { require('./self-heal').pushSelfHealError?.('login_stuck_discussion: ' + v.summary, 'parallel-coordinator'); } catch {}
+                    if (v && v.quorum && typeof v.proposedFix === 'string' && v.proposedFix) {
+                      // Recover EVERY worker currently stuck in login/idle — the
+                      // failure is global, not per-worker. _executeRuntimeRecovery
+                      // classifies the verdict (rotate proxy / restart worker /
+                      // reload page) + executes it.
+                      let recoveredAny = false;
+                      try {
+                        for (const [wid, w] of this.workers) {
+                          if (!w) continue;
+                          const st = (w as any).status;
+                          if (st === 'logging_in' || st === 'idle') {
+                            try {
+                              const r = await this._executeRuntimeRecovery(w, wid, v.proposedFix);
+                              if (r && r.ok) {
+                                recoveredAny = true;
+                                log(`[PARALLEL] Login-stuck verdict EXECUTED on WORKER-${wid} (${r.action}) — fix="${String(v.proposedFix).slice(0, 120)}" conf=${v.confidence}`, 'INFO', 'parallel');
+                                try { require('./self-heal').pushSelfHealError?.(`login_stuck_recovered: runtime verdict (${r.action}) executed for worker ${wid}`, 'parallel-coordinator'); } catch {}
+                              }
+                            } catch (recErr: any) {
+                              log(`[PARALLEL] Login-stuck recovery failed on WORKER-${wid}: ${recErr?.message || recErr}`, 'WARN', 'parallel');
+                            }
+                          }
+                        }
+                      } catch (iterErr: any) {
+                        log('[PARALLEL] Login-stuck recovery iteration error: ' + (iterErr?.message || iterErr), 'WARN', 'parallel');
+                      }
+                      if (recoveredAny) {
+                        // A runtime fix was applied — reset the counter so the bot
+                        // gets a fresh chance instead of immediately re-triggering.
+                        _globalLoginFailures = 0;
+                        log('[PARALLEL] Login-stuck runtime recovery applied — resetting failure counter; skipping code-patching self-heal.', 'INFO', 'parallel');
+                        _loginStagnationHealRunning = false;
+                        return;
+                      }
+                      log('[PARALLEL] Login-stuck verdict not actionable (fix="' + String(v.proposedFix).slice(0, 120) + '") — falling back to code-patching self-heal', 'WARN', 'parallel');
+                    } else if (v && v.quorum) {
+                      log('[PARALLEL] Login-stuck discussion reached quorum but proposed no runtime action — falling back to code-patching self-heal', 'DEBUG', 'parallel');
+                    } else {
+                      log('[PARALLEL] Login-stuck discussion did not reach quorum — falling back to code-patching self-heal', 'DEBUG', 'parallel');
+                    }
+                    runCodeHeal();
+                  })
+                  .catch((e: any) => { log('[PARALLEL] Login-stuck discussion error — falling back to code-patching self-heal: ' + (e?.message || e), 'WARN', 'parallel'); runCodeHeal(); });
+              } else {
+                runCodeHeal();
               }
-            } catch { /* discussion optional */ }
-            try {
-              const selfHealMod = require('./self-heal');
-              const fullHeal = selfHealMod.performSelfHeal;
-              if (typeof fullHeal === 'function') {
-                // skipRuntimeHeal:true — the runtime fast-pass always "succeeds"
-                // (cache flush counts gc() as success) and would gate the
-                // code-patch tribunal. Mirror cycle-cycle-manager.ts:4962.
-                Promise.resolve(fullHeal.call(selfHealMod, { skipRuntimeHeal: true, autoApply: true }))
-                  .catch((e: any) => log('[PARALLEL] Login-stuck self-heal error: ' + (e?.message || e), 'ERROR', 'parallel'))
-                  .finally(() => { _loginStagnationHealRunning = false; });
-              } else { _loginStagnationHealRunning = false; }
-            } catch (e: any) { _loginStagnationHealRunning = false; log('[PARALLEL] Login-stuck self-heal require failed: ' + (e?.message || e), 'ERROR', 'parallel'); }
+            } catch (e: any) {
+              log('[PARALLEL] Login-stuck discussion module unavailable — falling back to code-patching self-heal: ' + (e?.message || e), 'WARN', 'parallel');
+              runCodeHeal();
+            }
           }
           await this._sleep(30000);
           continue;
