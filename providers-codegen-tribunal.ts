@@ -338,10 +338,14 @@ async function generateCodeFixViaTribunal(
 
   try {
     const result = await _runFixConsensus(prompt, models, totalModels, ctl.signal, screenshot);
-    // If dedicated codegen providers all failed AND caller allows fallback,
-    // try non-codegen providers from the general registry.
-    if (!result && options?.allowNonCodegenFallback) {
-      log('Dedicated codegen providers exhausted — falling back to non-codegen providers from general registry', 'WARN', 'codegen');
+    // v2 (2026-12-01): ALWAYS fall back to general providers (incl. local
+    // Ollama) when dedicated codegen providers fail. Previously gated on
+    // options.allowNonCodegenFallback — if the caller didn't set it, the
+    // tribunal returned null (no fixes) even though Ollama (local, free) was
+    // available. User directive: "We have Ollama so there is no reason for it
+    // to fail." Callers can still opt out with allowNonCodegenFallback: false.
+    if (!result && options?.allowNonCodegenFallback !== false) {
+      log('Dedicated codegen providers exhausted — falling back to non-codegen providers from general registry (incl. local Ollama)', 'WARN', 'codegen');
       return await _fallbackToGeneralProviders(prompt, ctl.signal);
     }
     return result;
@@ -646,6 +650,15 @@ async function _fallbackToGeneralProviders(prompt: string, signal: any): Promise
   const capped = providers
     .sort((a: any, b: any) => (b.healthScore || 0) - (a.healthScore || 0))
     .slice(0, FALLBACK_MAX_PROVIDERS);
+  // v2 (2026-12-01): ALWAYS include Ollama (local, free) even if its health
+  // score kept it out of the top-N. The context-length recovery below (lines
+  // ~694-724) already handles Ollama's small-context quirk, so it should
+  // always get a turn. User directive: "We have Ollama so there is no reason
+  // for it to fail."
+  if (!capped.some((p: any) => p.name === 'Ollama')) {
+    const ollama = providers.find((p: any) => p.name === 'Ollama');
+    if (ollama) capped.push(ollama);
+  }
 
   log(`Fallback: trying ${capped.length} general provider(s): ${capped.map((p: any) => p.name).join(', ')}`, 'INFO', 'codegen');
 
