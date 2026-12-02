@@ -78,6 +78,45 @@ let _latestProxyOutcome: ProxyOutcome | null = null;
 let _latestNetworkError: NetworkErrorRecord | null = null;
 let _networkErrorHistory: NetworkErrorRecord[] = [];   // bounded ring buffer
 const MAX_NETWORK_ERROR_HISTORY = 20;
+// Per-proxy runtime failure tracking + blacklisting (2026-12-02). The rotator
+// validates each proxy before assignment (curl -I / TCP-CONNECT), but a proxy
+// that passes that cheap header probe can still drop the real HTTPS CONNECT
+// mid-bundle → ERR_TUNNEL_CONNECTION_FAILED / ERR_TIMED_OUT / ERR_ABORTED at
+// runtime. recordNetworkError logged those into a dashboard-only ring buffer
+// that _rotateProxy never consulted, so a dead proxy was re-selected every
+// round-robin cycle — the root cause of 968 consecutive login failures (every
+// proxy in the 13-proxy pool was cycled ~24× while none could actually tunnel
+// to the app host). These track per-proxy runtime failures and blacklist a
+// proxy after PROXY_FAIL_THRESHOLD fails within PROXY_FAIL_WINDOW_MS, skipping
+// it in _rotateProxy for PROXY_BLACKLIST_MS.
+const PROXY_FAIL_THRESHOLD = 3;                // 3 runtime fails → blacklist
+const PROXY_FAIL_WINDOW_MS = 5 * 60 * 1000;    // within a 5-min rolling window
+const PROXY_BLACKLIST_MS = 10 * 60 * 1000;     // blacklist for 10 min
+const _proxyFailures = new Map<string, number[]>();       // proxy → [fail timestamps]
+const _proxyBlacklistUntil = new Map<string, number>();   // proxy → skip-until ms
+function _isProxyBlacklisted(proxy: string, now: number = Date.now()): boolean {
+  const until = _proxyBlacklistUntil.get(proxy);
+  return !!until && until > now;
+}
+// Drop failure timestamps outside the rolling window; return the survivors.
+function _pruneProxyFailures(proxy: string, now: number): number[] {
+  const ts = (_proxyFailures.get(proxy) || []).filter(t => now - t < PROXY_FAIL_WINDOW_MS);
+  _proxyFailures.set(proxy, ts);
+  return ts;
+}
+// 2026-12-02 (user directive): "If the proxies keep on failing, skip to a direct
+// connection." The blacklist-clear-and-retry in _rotateProxy gives the pool a
+// fresh chance when every proxy is blacklisted, but if the network/proxies are
+// systematically down (the log's 968-consecutive-login-failure scenario) it
+// just loops forever burning round-robin cycles. These escalate: after
+// PROXY_EXHAUSTION_CLEARS "all blacklisted" events within a window, bypass to a
+// DIRECT connection for PROXY_DIRECT_COOLDOWN_MS, then auto-re-enable rotation
+// so a transient outage doesn't permanently strand the bot on direct.
+const PROXY_EXHAUSTION_CLEARS = 3;              // 3 all-blacklisted events → escalate
+const PROXY_EXHAUSTION_WINDOW_MS = 10 * 60 * 1000;  // within 10 min
+const PROXY_DIRECT_COOLDOWN_MS = 15 * 60 * 1000;    // stay direct 15 min, then retry proxies
+const _allBlacklistedClearTs: number[] = [];   // timestamps of all-blacklisted events
+let _directUntil = 0;                          // ms until which direct is forced (0 = off)
 
 function _recordProxyOutcome(outcome: ProxyOutcome): void {
   _latestProxyOutcome = outcome;
@@ -530,7 +569,22 @@ function bypassProxy(reason: string): void {
  */
 async function ensureValidProxy(): Promise<'current' | 'rotated' | 'bypassed' | 'direct'> {
   // If proxies are already disabled (e.g. by chrome-error handler), don't re-enable
-  if ((globalThis as any).__proxyDisabled) return 'direct';
+  // — UNLESS the bypass was an escalation (time-limited via _directUntil) whose
+  // cooldown has elapsed, in which case re-enable rotation so a transient outage
+  // doesn't permanently strand the bot on a direct connection (2026-12-02).
+  if ((globalThis as any).__proxyDisabled) {
+    if (_directUntil && Date.now() >= _directUntil) {
+      _directUntil = 0;
+      (globalThis as any).__proxyDisabled = false;
+      _proxyBlacklistUntil.clear();
+      _proxyFailures.clear();
+      _allBlacklistedClearTs.length = 0;
+      log('[IP] Direct-connection cooldown elapsed — re-enabling proxy rotation', 'INFO', 'ip-rotator');
+      // fall through to normal validation/rotation
+    } else {
+      return 'direct';
+    }
+  }
 
   const currentProxy = getCurrentProxy();
   if (!currentProxy) {
@@ -610,7 +664,27 @@ function recordNetworkError(error: any, context?: { url?: string; cycleCount?: n
     cycleCount: context?.cycleCount,
   };
   _recordNetworkError(rec);
-  log(`[IP] Network error recorded: ${errorType}${context?.url ? ' @ ' + context.url : ''}${rec.proxy ? ' (via ' + rec.proxy + ')' : ''}`, 'WARN');
+  // 2026-12-02: track per-proxy runtime failures + blacklist repeat offenders
+  // so _rotateProxy skips them instead of re-selecting every round-robin cycle.
+  // Only tunnel/proxy-class errors indicate the proxy itself is bad; transient
+  // NAV_TIMEOUT / TARGET_CLOSED are not blamed on the proxy.
+  const _proxyFault = errorType === 'ERR_TUNNEL_CONNECTION_FAILED'
+    || errorType === 'ERR_PROXY_CONNECTION_FAILED'
+    || errorType === 'ERR_CONNECTION_TIMED_OUT'
+    || errorType === 'ERR_CONNECTION_RESET'
+    || errorType === 'ERR_CONNECTION_CLOSED'
+    || errorType === 'ERR_EMPTY_RESPONSE';
+  if (_proxyFault && rec.proxy) {
+    const now = Date.now();
+    const ts = _pruneProxyFailures(rec.proxy, now);
+    ts.push(now);
+    _proxyFailures.set(rec.proxy, ts);
+    if (ts.length >= PROXY_FAIL_THRESHOLD && !_isProxyBlacklisted(rec.proxy, now)) {
+      _proxyBlacklistUntil.set(rec.proxy, now + PROXY_BLACKLIST_MS);
+      log(`[IP] Proxy ${rec.proxy} blacklisted for ${PROXY_BLACKLIST_MS / 1000}s after ${ts.length} runtime failures (${errorType}) — will be skipped by rotation`, 'WARN', 'ip-rotator');
+    }
+  }
+  log(`[IP] Network error recorded: ${errorType}${context?.url ? ' @ ' + context.url : ''}${rec.proxy ? ' (via ' + rec.proxy + ')' : ''}`, 'WARN', 'ip-rotator');
 }
 
 /**
@@ -761,7 +835,41 @@ function _declareIpBlocked(): void {
 function _rotateProxy(): string | null {
   if (_proxyUrls.length === 0) return null;
 
-  _currentProxyIndex = (_currentProxyIndex + 1) % _proxyUrls.length;
+  // 2026-12-02: skip blacklisted proxies (repeat runtime-fail offenders). Walk
+  // the full list once starting after the current index; if every proxy is
+  // blacklisted, clear the blacklist so they all get a fresh chance (the network
+  // may have recovered, or the list may have refreshed) rather than returning
+  // null and forcing a bypass.
+  const now = Date.now();
+  let chosen = -1;
+  for (let i = 0; i < _proxyUrls.length; i++) {
+    const idx = (_currentProxyIndex + 1 + i) % _proxyUrls.length;
+    if (!_isProxyBlacklisted(_proxyUrls[idx], now)) { chosen = idx; break; }
+  }
+  if (chosen === -1) {
+    const bl = _proxyUrls.filter(p => _isProxyBlacklisted(p, now)).length;
+    // 2026-12-02 (user directive: "If the proxies keep on failing, skip to a
+    // direct connection"): track each all-blacklisted event; after
+    // PROXY_EXHAUSTION_CLEARS within the window, escalate to a DIRECT connection
+    // instead of looping forever on a systematically-dead pool.
+    _allBlacklistedClearTs.push(now);
+    while (_allBlacklistedClearTs.length && now - _allBlacklistedClearTs[0] > PROXY_EXHAUSTION_WINDOW_MS) {
+      _allBlacklistedClearTs.shift();
+    }
+    if (_allBlacklistedClearTs.length >= PROXY_EXHAUSTION_CLEARS) {
+      const clears = _allBlacklistedClearTs.length;
+      _allBlacklistedClearTs.length = 0;
+      _directUntil = now + PROXY_DIRECT_COOLDOWN_MS;
+      log(`[IP] All proxies have failed ${clears}× within ${PROXY_EXHAUSTION_WINDOW_MS / 1000}s — escalating to DIRECT connection for ${PROXY_DIRECT_COOLDOWN_MS / 1000}s (per user directive: skip to direct when proxies keep failing)`, 'WARN', 'ip-rotator');
+      bypassProxy(`all proxies repeatedly failed (${clears}× blacklist exhaustion in ${PROXY_EXHAUSTION_WINDOW_MS / 1000}s) — escalating to direct connection`);
+      return null;
+    }
+    log(`[IP] All ${_proxyUrls.length} proxies blacklisted (${bl} active) — clearing blacklist + retrying (network may have recovered) [all-blacklisted event ${_allBlacklistedClearTs.length}/${PROXY_EXHAUSTION_CLEARS}]`, 'WARN', 'ip-rotator');
+    _proxyBlacklistUntil.clear();
+    _proxyFailures.clear();
+    chosen = (_currentProxyIndex + 1) % _proxyUrls.length;
+  }
+  _currentProxyIndex = chosen;
   const proxy = _proxyUrls[_currentProxyIndex];
   log(`[IP] Rotated to proxy ${_currentProxyIndex + 1}/${_proxyUrls.length}: ${proxy}`, 'INFO');
   return proxy;
@@ -779,6 +887,17 @@ function unblockIp(): void {
   _isIpBlocked = false;
   _consecutive403s = 0;
   log('[IP] IP block manually cleared.', 'INFO');
+}
+
+/**
+ * Manually clear the per-proxy runtime-failure blacklist (2026-12-02). Useful
+ * after a network/proxy-list refresh so previously-dead proxies get re-tried.
+ */
+function clearProxyBlacklist(): void {
+  const n = _proxyBlacklistUntil.size;
+  _proxyBlacklistUntil.clear();
+  _proxyFailures.clear();
+  log(`[IP] Proxy blacklist cleared (${n} entries removed) — all proxies eligible again`, 'INFO', 'ip-rotator');
 }
 
 /**
@@ -809,6 +928,11 @@ function getStatus(): Record<string, any> {
     latestProxyOutcome: _latestProxyOutcome,
     latestNetworkError: _latestNetworkError,
     networkErrorCount: _networkErrorHistory.length,
+    // 2026-12-02: per-proxy runtime-failure blacklist surface (dashboard).
+    blacklistedProxies: _proxyUrls.filter(p => _isProxyBlacklisted(p)),
+    proxyFailureCounts: Object.fromEntries(
+      Array.from(_proxyFailures.entries()).map(([p, ts]) => [p, ts.length])
+    ),
   };
 }
 
@@ -937,4 +1061,6 @@ module.exports = {
   getLatestProxyOutcome,
   getLatestNetworkError,
   getNetworkErrorHistory,
+  // 2026-12-02: per-proxy runtime-failure blacklist
+  clearProxyBlacklist,
 };
