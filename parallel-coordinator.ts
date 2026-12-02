@@ -1,4 +1,4 @@
-/ ═══════════════════════════════════════════════════════════════════════
+// ═══════════════════════════════════════════════════════════════════════
 // Parallel Browser Coordinator v2 — task-based distribution
 // ═══════════════════════════════════════════════════════════════════════
 //
@@ -998,7 +998,19 @@ class ParallelCoordinator {
       let b64 = '';
       try {
         await _preScreenshot(worker, worker.id);
-        const shot = await worker.page.screenshot({ type: 'jpeg', quality: 80 });
+        let shot = await worker.page.screenshot({ type: 'jpeg', quality: 80 });
+        // v2 (2026-12-01): screenshot validity check. A blank/white screenshot
+        // (the "blank for months" symptom) is < ~3000 bytes at jpeg quality 80.
+        // If the first capture is blank, the Flutter canvas hasn't painted yet —
+        // wait for a real render signal + retake (up to 3 tries). Mirrors the
+        // check in cycle-cycle-manager.ts:2483-2493. Without this, blank shots
+        // were fed straight to the VLM → hallucinated cards → reload loop → blank.
+        for (let _shotAttempt = 0; _shotAttempt < 3 && shot && shot.length < 3000; _shotAttempt++) {
+          log(`[WORKER-${id}] Vision login: screenshot blank (${shot.length} bytes < 3000) — waiting for paint before retake (attempt ${_shotAttempt + 1}/3)`, 'WARN', 'parallel');
+          try { await this._waitForFlutterRender(worker.page, id, 15000); } catch {}
+          try { await _preScreenshot(worker, worker.id); } catch {}
+          shot = await worker.page.screenshot({ type: 'jpeg', quality: 80 });
+        }
         b64 = shot.toString('base64');
         // Ship every vision-login screenshot to the external dashboard app
         // (automa-dashboard) via POST /api/screenshot. The dashboard client
