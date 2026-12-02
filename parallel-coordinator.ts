@@ -437,6 +437,19 @@ class ParallelCoordinator {
         failedReqs++;
         const reason = (req.failure() && req.failure().errorText) || 'unknown';
         log(`[WORKER-${id}] [request-failed] type=${type} host=${host} reason=${reason}`, 'WARN', 'parallel');
+        // 2026-12-02: feed tunnel/proxy runtime failures to the IP rotator so the
+        // offending proxy is blacklisted + skipped on the next rotation. Previously
+        // the parallel path only LOGGED these (cycle-cycle-manager + self-heal fed
+        // the rotator, but parallel mode never did) → dead proxies were re-selected
+        // every round-robin cycle, the root cause of 968 consecutive login failures.
+        if (/ERR_TUNNEL_CONNECTION_FAILED|ERR_PROXY_CONNECTION_FAILED|ERR_CONNECTION_TIMED_OUT|ERR_TIMED_OUT|ERR_CONNECTION_RESET|ERR_CONNECTION_CLOSED|ERR_EMPTY_RESPONSE/i.test(String(reason))) {
+          try {
+            const ipRot = require('./network-ip-rotator');
+            if (typeof ipRot.recordNetworkError === 'function') {
+              ipRot.recordNetworkError(new Error(String(reason)), { url: req.url() });
+            }
+          } catch { /* rotator optional */ }
+        }
       } catch {}
     });
     // Block the non-essential Atlassian support widget (automa.atlassian.net) so it
