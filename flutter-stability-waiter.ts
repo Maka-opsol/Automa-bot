@@ -159,12 +159,18 @@ class FlutterStabilityWaiter {
     // declaration indefinitely.
     const netOk = curr.networkIdle;
 
-    // ── Anti-blank guard ──
-    // If ALL content signals are zero, the page hasn't rendered yet.
-    // Do NOT declare stability — keep polling until something appears.
-    // This prevents declaring a blank white Flutter canvas as "stable".
-    const allZero = curr.semanticsCount === 0 && curr.domCount === 0 && curr.bodyHeight === 0;
-    if (allZero) return false;
+    // ── Anti-blank guard (v2, 2026-12-01) ──
+    // REQUIRE a positive render signal before declaring stability. The old guard
+    // only tripped when ALL THREE (semantics, DOM, bodyHeight) were zero — but an
+    // empty styled <body> has offsetHeight=784 (CSS reset / viewport min-height),
+    // so allZero was FALSE + the waiter declared a blank page "stabilized" (the
+    // exact "0 semantics, 0 DOM, height=784, netIdle=true" symptom behind months
+    // of blank screenshots). Now: require domCount > 0 OR semanticsCount > 0
+    // (real content). bodyHeight is NOT a content signal (it's non-zero on an
+    // empty page). This is the smoking-gun fix for the blank-screenshot loop.
+    if (curr.domCount === 0 && curr.semanticsCount === 0) {
+      return false; // blank — keep polling until real content appears
+    }
 
     // Require 3 of 4 signals (semantics, DOM, layout, network) to agree.
     // This makes network a soft gate — stability can be declared even if
