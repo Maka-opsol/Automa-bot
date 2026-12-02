@@ -259,7 +259,12 @@ async function _callWithModel(
     return responseText;
   };
 
-  const maxRetries = options.maxRetries ?? 0;
+  // 2026-12-02: default to 2 retries so Cloudflare recovers from transient
+  // empty_response / rate-limit instead of "Retry exhausted for Cloudflare:
+  // empty_response: max 0 retries exceeded (attempt 1/0)". Callers that pass
+  // maxRetries explicitly (the vision + codegen fallback pipelines pass 2)
+  // override this; the ?? 2 only protects callers that pass nothing.
+  const maxRetries = options.maxRetries ?? 2;
   const rawContent = await retryWithBackoff(makeRequest, { providerName: 'Cloudflare', signal, maxRetries });
   if (options.validate === false) return rawContent;
   return validateActionResponse(extractJSON(rawContent, 'Cloudflare'), 'Cloudflare');
