@@ -61,7 +61,7 @@ function getDb(): any { return _deps.database?.db; }
 function getCONFIG(): Record<string, any> { return _deps.config || require('./get-config'); }
 
 // ─── Tuning knobs ───
-const DEFAULT_INTERVAL_MS = 5 * 60 * 1000;            // survey every 5 min
+const DEFAULT_INTERVAL_MS = 6 * 60 * 1000;            // survey every 6 min (user directive: bot must check if it needs to self-heal/improve every 6 minutes)
 const VERIFY_DELAY_MS = 6 * 60 * 1000;                 // re-check 6 min after dispatch
 const MAX_ATTEMPTS = 3;                                // then escalate to human
 const DEDUP_WINDOW_MS = 10 * 60 * 1000;                // don't re-surface a resolved issue for 10 min
