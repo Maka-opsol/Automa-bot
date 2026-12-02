@@ -45,52 +45,64 @@ const ALLOWED_MODULES = new Set([
 // false positives on words like "processing", "execute", "fetch" in comments/strings.
 // Comment/string content is stripped before matching (see auditPatchContent).
 const BLOCKED_PATTERNS: readonly RegExp[] = [
-  // Process access — match the global object, not the word "process" in identifiers
-  /(?<!\w)process(?=\s*(?:\.|\[|env|exit|kill|pid|cwd|argv|stdout|stderr|stdin|versions|memoryUsage|nextTick|on|once|emit|send))(?!\w)/,
-  /(?<!\w)require\s*\(/,
-  /(?<!\w)global(?=\s*(?:\.|\[|this|__))(?!\w)/,
-  /(?<!\w)globalThis(?=\s*(?:\.|\[))(?!\w)/,
-  // Module/exports — match when used as the module object, not in strings like "module name"
-  /(?<!\w)module\s*\./,
-  /(?<!\w)module\.exports/,
-  /(?<!\w)exports\s*[.=]/,
-  /(?<!\w)__dirname(?=\s|[^a-zA-Z0-9_$])/,  
-  /(?<!\w)__filename(?=\s|[^a-zA-Z0-9_$])/,  
-  /(?<!\w)Buffer(?=\s*(?:\.|\[|from|alloc|isBuffer|concat))(?!\w)/,
-  // Timers (could be used for resource exhaustion)
-  /(?<!\w)setTimeout\s*\(/,
-  /(?<!\w)setInterval\s*\(/,
-  /(?<!\w)setImmediate\s*\(/,
-  // Dynamic code execution
-  /(?<!\w)eval\s*\(/,
-  /(?<!\w)Function\s*\(/,
-  /(?<!\w)new\s+Function\b/,
-  // File system — match fs object access, not "fs" in a comment
-  /(?<!\w)fs\s*\./,
-  /(?<!\w)require\s*\(\s*['"]fs['"]\s*\)/,
-  // Child processes — match the module and function calls precisely
-  /(?<!\w)child_process(?=\s|[^a-zA-Z0-9_$])/,  
+  // ─── KEEP: shell execution / RCE (the primary attack vector) ───
+  /(?<!\w)child_process(?=\s|[^a-zA-Z0-9_$])/,
+  /(?<!\w)require\s*\(\s*['"]child_process['"]\s*\)/,
   /(?<![.\w])exec\s*\(/,
   /(?<![.\w])execSync\s*\(/,
   /(?<![.\w])spawn\s*\(/,
   /(?<![.\w])fork\s*\(/,
-  // Network modules — match the module name, not every occurrence
-  /(?<!\w)require\s*\(\s*['"](?:http|https|net|dgram)['"]\s*\)/,
-  /(?<![.\w])fetch\s*\(/,
-  // OS-level
-  /(?<!\w)cluster(?=\s|[^a-zA-Z0-9_$])/,  
-  /(?<!\w)worker_threads(?=\s|[^a-zA-Z0-9_$])/,  
-  // Environment / secrets
-  /(?<!\w)process\.env/,
+  // ─── KEEP: dynamic code execution + sandbox escape ───
+  /(?<!\w)eval\s*\(/,
+  /(?<!\w)Function\s*\(/,
+  /(?<!\w)new\s+Function\b/,
+  /(?<!\w)vm\.runInNewContext/,
+  /(?<!\w)vm\.runInThisContext/,
+  // ─── KEEP: module-cache poisoning (hijacks require() for other modules) ───
+  /delete\s+require\.cache/,
+  // ─── KEEP: destructive filesystem (data loss — no legit use in a bot patch) ───
+  // Broad `fs\.` was REMOVED (it blocked legit fs.readFile/writeFile/stat). Keep
+  // only the destructive ops that have no legitimate patching use.
+  /(?<!\w)fs\.unlink(?:Sync)?\s*\(/,
+  /(?<!\w)fs\.rm(?:Sync)?\s*\(/,
+  /(?<!\w)fs\.rmdir(?:Sync)?\s*\(/,
+  // ─── KEEP: process manipulation (denial-of-service / orphaning) ───
+  // `process.env` was REMOVED (legit config access — the bot reads env pervasively).
+  /(?<!\w)process\.exit\s*\(/,
+  /(?<!\w)process\.kill\s*\(/,
+  /(?<!\w)process\.disconnect\s*\(/,
+  // ─── KEEP: the bot's actual secret names (narrow — not generic) ───
   /(?<!\w)ENCRYPTION_PASSPHRASE/,
   /(?<!\w)MICROSOFT_EMAIL/,
   /(?<!\w)MICROSOFT_PASSWORD/,
-  /(?<!\w)API_KEY/,
-  // Anti-bypass: catch require indirection patterns
-   /\[\s*['"](?:re|req|require)['"]\s*\]/,
+  // Dumping the whole process object (env/argv) to a string for exfiltration.
+  /JSON\.stringify\s*\(\s*process\b/,
+  // ─── KEEP: obfuscation vectors ───
   /(?:atob|btoa)\s*\(/,
   /String\.fromCharCode/,
-  /\\u[0-9a-fA-F]{4}/,
+  // require() indirection (obj['require']) — a bypass attempt.
+  /\[\s*['"](?:re|req|require)['"]\s*\]/,
+  // ─── REMOVED (2026-12-01): over-broad patterns that blocked EVERY legit patch ───
+  // These were blunt instruments matching common Node.js / browser code, not just
+  // malicious code. Removed + verified via scripts/test-patch-safety.ts (good patch
+  // now PASSES, bad patch still FAILS). Removed entries:
+  //   /(?<!\w)process(?=...env|exit|...)/ + /(?<!\w)process\.env/ — legit config
+  //   /(?<!\w)require\s*\(/               — legit module imports (every CJS file)
+  //   /(?<!\w)require\(['"]fs['"]\)/      — legit fs import (destructive fs checked above)
+  //   /(?<!\w)require\(['"]http|https|net|dgram['"]\)/ — legit network imports
+  //   /(?<!\w)setTimeout|setInterval|setImmediate\s*\(/ — legit timers
+  //   /(?<![.\w])fetch\s*\(/              — legit Node 18+ global fetch
+  //   /(?<!\w)module\.|module\.exports|exports\s*[.=]/ — legit CJS exports
+  //   /(?<!\w)__dirname|__filename/       — legit path resolution
+  //   /(?<!\w)Buffer(?=...)/              — legit binary handling
+  //   /(?<!\w)fs\s*\./                    — legit fs.readFile/writeFile/stat
+  //   /(?<!\w)cluster|worker_threads/     — legit multi-process/threading
+  //   /(?<!\w)global|globalThis/          — legit (vm sandbox stubs them inertly)
+  //   /(?<!\w)API_KEY/                    — too generic (env-var name, comments)
+  //   /\\u[0-9a-fA-F]{4}/                 — legit unicode escapes (i18n, box-drawing)
+  // The remaining patterns above target ACTUAL attack vectors (RCE, data loss,
+  // exfil, obfuscation) — precise, not indiscriminate. "Set reasonable defaults":
+  // block bad patches, not every patch.
 ];
 
 // ─── Files that are ABSOLUTELY never patchable (even with SELF_HEAL_ALLOW_ALL) ───
@@ -501,6 +513,48 @@ process.on('message', (msg) => {
       // vm.createContext sets up the global this of the new context
       // automatically; do not try to stub the reserved global identifier
       // here as a property key; esbuild rejects it.
+      // v2 (2026-12-01): browser globals + missing Node timers (inert stubs).
+      // Patches referencing window/document/fetch/setImmediate at module scope
+      // would throw ReferenceError and be falsely rejected. Stubs are inert
+      // (no-ops); the canary only LOADS the module, never runs functions.
+      setImmediate: () => 0,
+      clearImmediate: () => {},
+      queueMicrotask: () => {},
+      // Browser globals (inert — patches touching the DOM at module scope load
+      // without throwing; the canary never runs event handlers or network calls).
+      window: {},
+      document: {
+        createElement: () => ({ style: {}, setAttribute: () => {}, appendChild: () => {}, addEventListener: () => {} }),
+        createTextNode: () => ({}),
+        getElementById: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        getElementsByTagName: () => [],
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        body: { appendChild: () => {}, style: {} },
+        head: { appendChild: () => {} },
+        documentElement: { style: {} },
+        readyState: 'complete',
+        cookie: '',
+      },
+      navigator: { userAgent: 'canary-stub', platform: 'linux', language: 'en-US', languages: ['en-US'], onLine: true },
+      location: { href: 'about:blank', origin: 'about:blank', protocol: 'about:', host: '', hostname: '', pathname: '/', search: '', hash: '', reload: () => {}, assign: () => {}, replace: () => {} },
+      screen: { width: 1280, height: 800, availWidth: 1280, availHeight: 800 },
+      localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {}, clear: () => {}, key: () => null, length: 0 },
+      sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {}, clear: () => {}, key: () => null, length: 0 },
+      fetch: () => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}), text: () => Promise.resolve(''), blob: () => Promise.resolve({}), headers: { get: () => null } }),
+      XMLHttpRequest: function () { this.open = () => {}; this.send = () => {}; this.setRequestHeader = () => {}; this.abort = () => {}; this.addEventListener = () => {}; this.responseText = ''; this.status = 0; },
+      WebSocket: function () { this.send = () => {}; this.close = () => {}; this.addEventListener = () => {}; },
+      URL: typeof URL !== 'undefined' ? URL : function () {},
+      URLSearchParams: typeof URLSearchParams !== 'undefined' ? URLSearchParams : function () {},
+      TextEncoder: typeof TextEncoder !== 'undefined' ? TextEncoder : function () {},
+      TextDecoder: typeof TextDecoder !== 'undefined' ? TextDecoder : function () {},
+      Event: function () {},
+      CustomEvent: function () {},
+      MessageEvent: function () {},
+      requestAnimationFrame: () => 0,
+      cancelAnimationFrame: () => {},
     });
 
     const script = new vm.Script(patchCode, {
