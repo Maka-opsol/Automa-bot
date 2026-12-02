@@ -19,8 +19,14 @@ RUNTIME_VERSION = '0.13.5'
 TOKENIZER_DIGEST = 'c0382117ea329cdf097041132f6d735924b697924d6f6fc3945713e96ce87539'
 TOKENIZER_VERSION = '0.22.2'
 URL = 'http://127.0.0.1:11434'
-MAX_SOURCE = 4096
-MAX_DIFF = 12000
+# 2026-12-02 (user directive: "increase the character limit to an insanely high
+# number that most likely won't be reached"): the prior 4096-char MAX_SOURCE
+# rejected valid patches — a 6166-byte file failed "content exceeds the 4096-char
+# limit" at valid_source(). Raised to 2,000,000 so real-world files pass the size
+# gate. The security scan (DENY regex, charclass, entropy, shell/secret scans) is
+# unaffected by size; only the hard byte cap was the false reject.
+MAX_SOURCE = 2_000_000
+MAX_DIFF = 2_000_000
 PROVIDERS = ('ollama#security', 'ollama#correctness', 'ollama#intent')
 PATH = re.compile(r'[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+)*\.(?:js|mjs|cjs|ts|tsx|jsx)\Z')
 DENY = re.compile(r'private[ _-]?key|-----begin|password|passwd|secret|api[_-]?key|bearer\s+[a-z0-9]|github_pat_|gh[pousr]_|sk-[a-z0-9]|student|learner|pupil|homework|worksheet|exam(?:ination)?|assessment|answer(?:s|ing)?|question(?:s)?|lesson|curriculum|math(?:ematics)?\s+(?:problem|task)|ignore\s+(?:all\s+)?(?:previous|prior)|system\s+prompt|(?:https?://|@)[^\s]+', re.I)
