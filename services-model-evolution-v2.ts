@@ -1,4 +1,3 @@
-
 'use strict';
 
 // ─── Dependency Injection ───
@@ -306,9 +305,19 @@ function _rollbackToFallback(): void {
   if (fallback) {
     getSetModelRole()?.run('active', fallback.model_id);
     _log(`Rolled back to fallback: ${fallback.model_id} (${fallback.provider})`, 'WARN', 'evolution');
-  } else {
-    _log('No fallback model available for rollback!', 'ERROR', 'evolution');
+    return;
   }
+  // 2026-12-02: no DB fallback row is registered. Previously this dead-ended on
+  // ERROR "No fallback model available for rollback!" with no recovery. The
+  // evolution rollback is a model-management path (promote/demotion), NOT the
+  // primary self-heal path — the codegen tribunal (providers-codegen-tribunal)
+  // is, and it now force-includes Ollama + retries with maxRetries:2 + truncates
+  // on context-length/request-too-large. So degrade gracefully: retain the
+  // current active model + log a WARN (not ERROR) so the self-heal path is not
+  // mistaken for a hard failure. A DB fallback row can be seeded by running the
+  // model-evolution discovery (see advanced-discovery) once a cloud model
+  // succeeds, so future rollbacks have a target.
+  _log('No DB fallback model registered for rollback — retaining current active model. The codegen tribunal (with Ollama as the force-included last-resort + maxRetries:2 + prompt-truncation) remains the self-heal path.', 'WARN', 'evolution');
 }
 
 /**
