@@ -163,7 +163,16 @@ async function runBootstrap({ container, log, logError, ollamaProvider }: any): 
     process.env.APP_URL ||
     'https://app.mathu.co.za/';
   const BOOTSTRAP_NAV_TIMEOUT_MS = parseInt(process.env.BOOTSTRAP_NAV_TIMEOUT_MS || '30000', 10);
-  const BOOTSTRAP_OLLAMA_TIMEOUT_MS = parseInt(process.env.BOOTSTRAP_OLLAMA_TIMEOUT_MS || '60000', 10);
+  // 0 = never time out (default, 2026-11-28). The vision model (qwen2.5vl:7b)
+  // legitimately takes 60-120s on first inference (model load + inference), and
+  // the prior 60s default aborted mid-inference → "Ollama call timed out" at
+  // iter 1. The provider already passes timeoutMs:0 to the underlying call
+  // (providers-ollama.ts:151), so the only timeout firing was the Promise.race
+  // reject below. 0 disables that race — the call waits however long the model
+  // takes. The max-iterations cap + stuck-detection (3 same actions) still bound
+  // the overall loop. Set BOOTSTRAP_OLLAMA_TIMEOUT_MS to a nonzero ms to
+  // re-enable a hard per-call cap.
+  const BOOTSTRAP_OLLAMA_TIMEOUT_MS = parseInt(process.env.BOOTSTRAP_OLLAMA_TIMEOUT_MS || '0', 10);
   const BOOTSTRAP_POST_ACTION_DELAY_MS = parseInt(process.env.BOOTSTRAP_POST_ACTION_DELAY_MS || '1500', 10);
 
   if (!BOOTSTRAP_ENABLED) {
@@ -228,11 +237,35 @@ async function runBootstrap({ container, log, logError, ollamaProvider }: any): 
   let page: any;
   try {
     page = browser.getPage();
-    await page.goto(BOOTSTRAP_TARGET_URL, {
-      waitUntil: 'domcontentloaded',
-      timeout: BOOTSTRAP_NAV_TIMEOUT_MS,
-    });
-    log(`Bootstrap: navigated to ${BOOTSTRAP_TARGET_URL}`, 'INFO', 'bootstrap');
+    // 2026-12-02: try the primary BOOTSTRAP_TARGET_URL, then fall back to the
+    // repo's known-good app host if the primary is unreachable. The deploy's
+    // env can set a wrong/typo'd URL (e.g. "math-ultama.base44.app") or a host
+    // the current proxy can't tunnel to (ERR_TUNNEL_CONNECTION_FAILED); the
+    // bootstrap is Ollama calibration + non-fatal, but a wrong host wastes the
+    // whole Ollama loop + logs a scary ERROR. Dedup the list so a primary that
+    // IS the known-good host isn't tried twice.
+    const _FALLBACK_HOSTS = Array.from(new Set(
+      [BOOTSTRAP_TARGET_URL, 'https://app.mathu.co.za/'].filter(Boolean)
+    ));
+    let navOk = false;
+    let lastNavErr: any = null;
+    for (let i = 0; i < _FALLBACK_HOSTS.length; i++) {
+      const url = _FALLBACK_HOSTS[i];
+      try {
+        await page.goto(url, {
+          waitUntil: 'domcontentloaded',
+          timeout: BOOTSTRAP_NAV_TIMEOUT_MS,
+        });
+        log(`Bootstrap: navigated to ${url}`, 'INFO', 'bootstrap');
+        navOk = true;
+        break;
+      } catch (e: any) {
+        lastNavErr = e;
+        const msg = String(e?.message || e).substring(0, 140);
+        log(`Bootstrap: navigation to ${url} failed (${msg}) — ${i < _FALLBACK_HOSTS.length - 1 ? 'trying next fallback host' : 'no more fallback hosts'}`, 'WARN', 'bootstrap');
+      }
+    }
+    if (!navOk) throw lastNavErr;
   } catch (e: any) {
     logError('Bootstrap: navigation to target URL failed', e);
     if (BOOTSTRAP_STRICT) return { success: false, iterations: 0, reason: 'navigation_failed' };
@@ -269,15 +302,26 @@ async function runBootstrap({ container, log, logError, ollamaProvider }: any): 
     // normalize to 'wait').
     let rawResponse: any;
     try {
-      rawResponse = await Promise.race([
-        ollamaFn(compressed, BOOTSTRAP_PROMPT, null, {
+      // Never time out when BOOTSTRAP_OLLAMA_TIMEOUT_MS=0 (default): await the
+      // call directly with no race-reject timer. The provider already passes
+      // timeoutMs:0 internally (providers-ollama.ts:151), so a nonzero value
+      // here only re-enables this race as a hard per-call cap.
+      if (BOOTSTRAP_OLLAMA_TIMEOUT_MS > 0) {
+        rawResponse = await Promise.race([
+          ollamaFn(compressed, BOOTSTRAP_PROMPT, null, {
+            validate: false,
+            timeoutMs: BOOTSTRAP_OLLAMA_TIMEOUT_MS,
+          }),
+          new Promise((_, reject) =>
+            setTimeout(() => reject(new Error('Ollama call timed out')), BOOTSTRAP_OLLAMA_TIMEOUT_MS),
+          ),
+        ]);
+      } else {
+        rawResponse = await ollamaFn(compressed, BOOTSTRAP_PROMPT, null, {
           validate: false,
-          timeoutMs: BOOTSTRAP_OLLAMA_TIMEOUT_MS,
-        }),
-        new Promise((_, reject) =>
-          setTimeout(() => reject(new Error('Ollama call timed out')), BOOTSTRAP_OLLAMA_TIMEOUT_MS),
-        ),
-      ]);
+          timeoutMs: 0,
+        });
+      }
     } catch (e: any) {
       logError(`Bootstrap iter ${iter}: Ollama call failed`, e);
       await sleep(2000);
