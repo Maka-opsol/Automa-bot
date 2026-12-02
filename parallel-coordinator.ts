@@ -73,6 +73,29 @@ let _loginStagnationHealRunning = false;
 // self-heal (with the 3-Ollama discussion) after 8 (~2-3 min) — much sooner
 // than the 20-min v12 stagnation backstop below. Reset to 0 on any success.
 let _globalLoginFailures = 0;
+// Recovery circuit breaker (2026-12-02). The bot was caught in a tight loop
+// firing "Login-stuck verdict → rotate proxy + restart worker" every ~70ms —
+// 333 executions in 29s, each worker recreated 111×, all 14 proxies cycled
+// ~24×, while the real "Login failed — retrying in 30s" backoff fired only 3×.
+// _executeRuntimeRecovery had NO per-worker cooldown, so every trigger path
+// (the 8-failure gate, the blank-page gate, the desperate heal, restarted-loop
+// races) could churn it; and a restart that didn't yield a successful login was
+// counted as "recovered" + reset _globalLoginFailures to 0, re-arming the
+// 8-failure gate instantly. These enforce a hard per-worker + global cooldown
+// and a consecutive-recovery cap, so a worker is restarted at most once per
+// RECOVERY_COOLDOWN_MS and at most MAX_CONSECUTIVE_RECOVERIES times before the
+// bot stops repeating a fix that isn't working and lets the login backoff run.
+const RECOVERY_COOLDOWN_MS = 60000;        // per-worker: ≥60s between restarts/rotations
+const GLOBAL_RECOVERY_COOLDOWN_MS = 15000; // global: ≥15s between ANY two recoveries
+const MAX_CONSECUTIVE_RECOVERIES = 3;      // then stop + wait (don't repeat a failing fix)
+const _lastRecoveryPerWorker = new Map<number, number>();  // workerId → ms of last recovery
+const _recoveryCountPerWorker = new Map<number, number>(); // workerId → consecutive recoveries since last successful login
+let _lastGlobalRecoveryTs = 0;
+// A real login succeeded — the recovery attempts worked (or were unneeded).
+// Clear the per-worker recovery counters so future stalls start fresh.
+function _resetRecoveryStateForSuccess(): void {
+  _recoveryCountPerWorker.clear();
+}
 // Worker statuses that mean "actively progressing on a module" — if NO worker
 // is in one of these, the bot is stuck in login/browse/idle/error and making no
 // progress. Covers the all-'logging_in' pattern (the 5h log) AND oscillation
@@ -500,7 +523,12 @@ class ParallelCoordinator {
         const loggedIn = await this._ensureLoggedIn(worker, id);
         if (!loggedIn) {
           _globalLoginFailures++;
-          log(`[WORKER-${id}] Login failed — retrying in 30s (global failures: ${_globalLoginFailures})`, 'WARN', 'parallel');
+          // 2026-12-02: exponential backoff. A fixed 30s retry forever never gives a
+          // broken proxy/network/credential set time to recover, and (combined with
+          // the now-fixed recovery churn) kept the bot spinning. 30s → 60s → 120s →
+          // 240s → 300s (cap), doubling every 8 global failures, resetting on success.
+          const _loginBackoffMs = Math.min(30000 * Math.pow(2, Math.min(Math.floor(_globalLoginFailures / 8), 4)), 300000);
+          log(`[WORKER-${id}] Login failed — retrying in ${Math.round(_loginBackoffMs / 1000)}s (global failures: ${_globalLoginFailures})`, 'WARN', 'parallel');
           // Gap-B FIX (2026-11-28): fire the self-heal + 3-Ollama discussion
           // after 8 consecutive login failures (~2-3 min across 3 workers) so
           // the bot diagnoses + attempts a fix long before the 20-min v12
@@ -546,6 +574,7 @@ class ParallelCoordinator {
                       // classifies the verdict (rotate proxy / restart worker /
                       // reload page) + executes it.
                       let recoveredAny = false;
+                      let cooldownAny = false;
                       try {
                         for (const [wid, w] of this.workers) {
                           if (!w) continue;
@@ -557,6 +586,12 @@ class ParallelCoordinator {
                                 recoveredAny = true;
                                 log(`[PARALLEL] Login-stuck verdict EXECUTED on WORKER-${wid} (${r.action}) — fix="${String(v.proposedFix).slice(0, 120)}" conf=${v.confidence}`, 'INFO', 'parallel');
                                 try { require('./self-heal').pushSelfHealError?.(`login_stuck_recovered: runtime verdict (${r.action}) executed for worker ${wid}`, 'parallel-coordinator'); } catch {}
+                              } else if (r && (r.action === 'cooldown' || r.action === 'recovery-cap')) {
+                                // The verdict IS actionable (rotate/restart) — it is just
+                                // rate-limited by the recovery circuit breaker. Do NOT fall
+                                // through to code-patching (a login/proxy/runtime problem is
+                                // not a code bug) + do NOT claim a fake recovery.
+                                cooldownAny = true;
                               }
                             } catch (recErr: any) {
                               log(`[PARALLEL] Login-stuck recovery failed on WORKER-${wid}: ${recErr?.message || recErr}`, 'WARN', 'parallel');
@@ -567,10 +602,18 @@ class ParallelCoordinator {
                         log('[PARALLEL] Login-stuck recovery iteration error: ' + (iterErr?.message || iterErr), 'WARN', 'parallel');
                       }
                       if (recoveredAny) {
-                        // A runtime fix was applied — reset the counter so the bot
-                        // gets a fresh chance instead of immediately re-triggering.
-                        _globalLoginFailures = 0;
-                        log('[PARALLEL] Login-stuck runtime recovery applied — resetting failure counter; skipping code-patching self-heal.', 'INFO', 'parallel');
+                        // 2026-12-02: do NOT reset _globalLoginFailures here. A restart that
+                        // has not yet produced a successful login is NOT a recovery — resetting
+                        // the counter re-armed the 8-failure gate instantly, which (with no
+                        // per-worker cooldown) drove the 333-execution/29s churn. The counter
+                        // resets naturally on a real successful login below (line ~598). The
+                        // _lastLoginStagnationHealTs cooldown (6 min) gates the next attempt.
+                        log('[PARALLEL] Login-stuck runtime recovery applied — verdict executed; the failure counter resets only on a real successful login. Skipping code-patching self-heal.', 'INFO', 'parallel');
+                        _loginStagnationHealRunning = false;
+                        return;
+                      }
+                      if (cooldownAny) {
+                        log('[PARALLEL] Login-stuck recovery rate-limited by the circuit breaker (cooldown/cap) — waiting for the login backoff; no code-patching self-heal (a runtime/proxy problem is not a code bug).', 'INFO', 'parallel');
                         _loginStagnationHealRunning = false;
                         return;
                       }
@@ -591,11 +634,12 @@ class ParallelCoordinator {
               runCodeHeal();
             }
           }
-          await this._sleep(30000);
+          await this._sleep(_loginBackoffMs);
           continue;
         }
         // Login succeeded — reset the global failure counter.
         _globalLoginFailures = 0;
+        _resetRecoveryStateForSuccess(); // 2026-12-02: a real login clears the per-worker recovery cap.
 
         // Step 2: Navigate to assignments page
         worker.status = 'browsing_assignments';
@@ -881,6 +925,29 @@ class ParallelCoordinator {
     const log = getLog();
     const fix = String(proposedFix || '').toLowerCase();
     if (!fix) return null;
+    // Circuit breaker (2026-12-02): stop the 70ms recovery churn. If this worker
+    // was recovered within the last RECOVERY_COOLDOWN_MS, or the global recovery
+    // throttle hasn't elapsed, or the worker has already been restarted
+    // MAX_CONSECUTIVE_RECOVERIES times without a successful login, do NOTHING —
+    // rotating a proxy + recreating the worker again will not help (the verdict
+    // was the same "Rotate proxy" conf=0.9 for 333 consecutive executions) and it
+    // burns a fresh context+page each time. Return ok:false so callers do not
+    // claim a fake recovery or re-arm the 8-failure gate.
+    const _now = Date.now();
+    const _lastWorker = _lastRecoveryPerWorker.get(id) || 0;
+    const _workerCount = _recoveryCountPerWorker.get(id) || 0;
+    if (_workerCount >= MAX_CONSECUTIVE_RECOVERIES) {
+      log(`[WORKER-${id}] Runtime verdict: SKIPPED — already restarted ${_workerCount}× without a successful login; stopping recovery so the login backoff can run (fix="${String(proposedFix).slice(0, 80)}")`, 'WARN', 'parallel');
+      return { action: 'recovery-cap', ok: false };
+    }
+    if (_now - _lastWorker < RECOVERY_COOLDOWN_MS) {
+      log(`[WORKER-${id}] Runtime verdict: SKIPPED — per-worker cooldown (${Math.round((_now - _lastWorker) / 1000)}s < ${RECOVERY_COOLDOWN_MS / 1000}s since last recovery; fix="${String(proposedFix).slice(0, 80)}")`, 'DEBUG', 'parallel');
+      return { action: 'cooldown', ok: false };
+    }
+    if (_now - _lastGlobalRecoveryTs < GLOBAL_RECOVERY_COOLDOWN_MS) {
+      log(`[WORKER-${id}] Runtime verdict: SKIPPED — global recovery throttle (${Math.round((_now - _lastGlobalRecoveryTs) / 1000)}s < ${GLOBAL_RECOVERY_COOLDOWN_MS / 1000}s; fix="${String(proposedFix).slice(0, 80)}")`, 'DEBUG', 'parallel');
+      return { action: 'cooldown', ok: false };
+    }
     const cfg = getCONFIG();
     const appUrl = (cfg && cfg.APP_URL) || '';
 
@@ -919,6 +986,9 @@ class ParallelCoordinator {
           const target = appUrl || worker.page.url();
           await worker.page.goto(target, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
           log(`[WORKER-${id}] Runtime verdict: hard-reloaded page${appUrl ? ' → APP_URL' : ''}`, 'INFO', 'parallel');
+          _lastRecoveryPerWorker.set(id, Date.now());
+          _lastGlobalRecoveryTs = Date.now();
+          _recoveryCountPerWorker.set(id, (_recoveryCountPerWorker.get(id) || 0) + 1);
           return { action: wantsRotate ? 'rotate-proxy+reload-page' : 'reload-page', ok: true };
         } catch (e: any) {
           log(`[WORKER-${id}] Hard reload failed — escalating to full restart: ${e?.message || e}`, 'WARN', 'parallel');
@@ -934,6 +1004,9 @@ class ParallelCoordinator {
       this.workers.delete(id);
       await this._createWorker(id);
       log(`[WORKER-${id}] Runtime verdict: restarted worker (closed page+context, recreated via _createWorker)`, 'INFO', 'parallel');
+      _lastRecoveryPerWorker.set(id, Date.now());
+      _lastGlobalRecoveryTs = Date.now();
+      _recoveryCountPerWorker.set(id, (_recoveryCountPerWorker.get(id) || 0) + 1);
       const action = wantsRotate ? 'rotate-proxy+restart-worker' : (wantsReload ? 'reload-escalated-to-restart-worker' : 'restart-worker');
       return { action, ok: true };
     } catch (e: any) {
@@ -1106,6 +1179,15 @@ class ParallelCoordinator {
                       if (recovered && recovered.ok) {
                         log(`[WORKER-${id}] Runtime verdict EXECUTED (${recovered.action}) — skipping code-patching self-heal. fix="${String(v.proposedFix).slice(0, 120)}" conf=${v.confidence}`, 'INFO', 'parallel');
                         try { require('./self-heal').pushSelfHealError?.(`blank_page_recovered: runtime verdict (${recovered.action}) executed for worker ${id}`, 'parallel-coordinator'); } catch {}
+                        _loginStagnationHealRunning = false;
+                        return;
+                      }
+                      if (recovered && (recovered.action === 'cooldown' || recovered.action === 'recovery-cap')) {
+                        // The verdict is actionable (rotate/restart) but the circuit breaker
+                        // rate-limited it. Don't claim a recovery + don't fall through to
+                        // code-patching (a blank Flutter page is a runtime/network failure,
+                        // not a code bug) — just wait for the cooldown/backoff.
+                        log(`[WORKER-${id}] Runtime verdict rate-limited (${recovered.action}) — waiting for the cooldown/backoff; no code-patching self-heal. fix="${String(v.proposedFix).slice(0, 120)}"`, 'INFO', 'parallel');
                         _loginStagnationHealRunning = false;
                         return;
                       }
