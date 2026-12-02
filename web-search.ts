@@ -20,6 +20,7 @@
 // ═══════════════════════════════════════════════════════════════════════════
 
 let _externalSearchCooldownUntil = 0;
+let _externalSearchCooldownLogged = false;   // only log the cooldown entry once per cooldown window
 
 let _deps: Record<string, any> = {};
 function _injectDependencies(deps: Record<string, any>) { _deps = deps; }
@@ -332,9 +333,13 @@ async function searchWeb(query: any, _maxResults = 1): Promise<string | null> {
 
   // Avoid repeating known-unreachable public-search calls during an outage.
   if (Date.now() < _externalSearchCooldownUntil) {
-    log('External web search is cooling down after recent network failures.', 'DEBUG', 'web-search');
+    if (!_externalSearchCooldownLogged) {
+      _externalSearchCooldownLogged = true;
+      log('External web search is cooling down after recent network failures.', 'DEBUG', 'web-search');
+    }
     return null;
   }
+  _externalSearchCooldownLogged = false;
 
   // ── Backend 1: DuckDuckGo HTML search ──
   let result = await searchDuckDuckGoHTML(queryStr);
