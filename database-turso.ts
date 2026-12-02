@@ -946,16 +946,30 @@ async function syncToTurso(): Promise<{ synced: number; errors: number }> {
       const patches = db.db?.prepare('SELECT * FROM patch_history ORDER BY timestamp DESC LIMIT 500')?.all() || [];
       if (patches.length > 0) {
         if (useBatch) {
+          // 2026-12-02: use the DASHBOARD's column set (patch_id, filename, ...),
+          // NOT the bot's (id, timestamp, ...). The dashboard owns the remote
+          // patch_history table (app.js:135 CREATE TABLE + app.js:149-151 ALTER
+          // adds its cols). The bot's _ensureTursoPatchHistorySchema was meant to
+          // ADD the bot's cols (id, stages_json, ...) so the bot's INSERT worked,
+          // but on Turso that ALTER ADD COLUMN can fail silently (swallowed by the
+          // catch at :245) → "no such column: id (at offset 56)" → Turso HTTP 400
+          // → github_push unknown. Using the dashboard's cols (guaranteed present
+          // by the dashboard's own migration) makes the bot's remote sync robust
+          // regardless of which migration ran. The bot's full patch data (patch
+          // text, status, stages_json) stays in the bot's LOCAL DB (the source of
+          // truth for the bot); the remote row is a summary for cross-deploy
+          // visibility. Map: patch_id=local id, filename=file, size=patch length,
+          // created_at=timestamp, submitted_by='bot-sync'.
           const stmts = patches.map((r: any) =>
-            `INSERT OR REPLACE INTO patch_history (id, timestamp, description, file, patch, status, applied_at, branch, stages_json) VALUES (${_esc(r.id)}, ${_esc(r.timestamp)}, ${_esc(r.description)}, ${_esc(r.file)}, ${_esc(r.patch)}, ${_esc(r.status)}, ${_esc(r.applied_at)}, ${_esc(r.branch)}, ${_esc(r.stages_json)})`
+            `INSERT OR REPLACE INTO patch_history (patch_id, filename, description, submitted_by, commit_sha, branch, size, anonymous, created_at) VALUES (${_esc(String(r.id))}, ${_esc(r.file)}, ${_esc(r.description)}, ${_esc('bot-sync')}, ${_esc('')}, ${_esc(r.branch)}, ${_esc(r.patch ? String(r.patch).length : 0)}, 0, ${_esc(r.timestamp)})`
           );
           await client.executeMultiple(stmts.join('; '));
           synced += patches.length;
         } else {
           for (const row of patches) {
             const ok = await _exec(
-              'INSERT OR REPLACE INTO patch_history (id, timestamp, description, file, patch, status, applied_at, branch, stages_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
-              [row.id, row.timestamp, row.description, row.file, row.patch, row.status, row.applied_at, row.branch, row.stages_json]
+              'INSERT OR REPLACE INTO patch_history (patch_id, filename, description, submitted_by, commit_sha, branch, size, anonymous, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+              [String(row.id), row.file, row.description, 'bot-sync', '', row.branch, row.patch ? String(row.patch).length : 0, 0, row.timestamp]
             );
             if (ok) synced++; else errors++;
           }
