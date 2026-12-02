@@ -2,13 +2,16 @@
 
 // ─── BazaarLink Rate Limiter ─────────────────────────────────────────────
 //
-// 50 free requests/day for codegen. Simpler than OpenRouter limiter
-// since BazaarLink is ONLY used for codegen (single priority tier).
+// 60 free requests/day for codegen (upstream returns "daily limit of 60
+// free-model requests"). Simpler than OpenRouter limiter since BazaarLink is
+// ONLY used for codegen (single priority tier).
 //
 // Persistence: /tmp/bazaarlink-rate-limit.json + DB calibration.
 // On startup, reconciles whichever has the higher count.
+// 2026-12-02: default raised 50 → 60 to match the real upstream limit (the
+// prior 50 caused the bot to discover the ceiling only after 10 wasted 429s).
 
-const DAILY_LIMIT = parseInt(process.env.BAZAARLINK_DAILY_LIMIT || '50', 10);
+const DAILY_LIMIT = parseInt(process.env.BAZAARLINK_DAILY_LIMIT || '60', 10);
 
 // ─── State ──────────────────────────────────────────────────────────────
 
