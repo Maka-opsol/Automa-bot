@@ -31,7 +31,7 @@ function getCONFIG(): Record<string, any> { return _deps.config || require('./ge
 // Executive privileges: activated by inputting the EXECUTIVE_KEY on the dashboard.
 // Not just "set" — must be actively provided to activate.
 function isExecutiveMode(): boolean {
-  try { return !!require('./dashboard-server').isExecutivePrivilegesActive?.(); } catch { return false; }
+  try { return !!require('./app').isExecutivePrivilegesActive?.(); } catch { return false; }
 }
 
 /**
@@ -1328,6 +1328,19 @@ interface SelfHealOptions {
    * the bot can apply a patch.
    */
   autoApply?: boolean;
+  /**
+   * 2026-12-02: Self-heal Rush Mode flag. When true, bypasses EVERY safety gate
+   * the bot-side apply path has — the diff-minimizer (B3), the canary rollout,
+   * the audit, the pre-promotion validation, the adversarial tester — + pushes
+   * the patch directly to GitHub at maximum speed. This is the "unrestricted
+   * patches" the user authorized for Rush Mode ("the bot has to do things that
+   * to the uninitiated mind would be deemed as risky"). Implies autoApply. Only
+   * set by the Rush Mode driver (parallel-coordinator _runRushMode) when the bot
+   * has made zero progress (blank/no-module-in-1hr/no-state-shift-in-30min). The
+   * dashboard pipeline is NOT involved (self-heal-git-deploy pushes directly to
+   * GitHub → Render rebuild), so the dashboard gates don't block these patches.
+   */
+  unrestricted?: boolean;
 }
 
 async function performSelfHeal(options?: SelfHealOptions) {
@@ -1465,13 +1478,17 @@ async function performSelfHeal(options?: SelfHealOptions) {
     // OPT-IN: defaults to false on every restart. Must be toggled ON per session
     // via the dashboard. Cannot be persisted.
     const executiveMode = isExecutiveMode();
+    // 2026-12-02: unrestricted (Rush Mode) implies EVERY bypass — diff-minimizer,
+    // canary, audit, validation, adversarial tester — same as executiveMode for
+    // the executiveMode-gated gates + acceptAnyFix for the acceptAnyFix-gated ones.
+    const unrestricted = !!options?.unrestricted;
     // autoApply (2026-11-28): autonomous triggers pass options.autoApply to
     // skip the audit + apply tribunal fixes WITHOUT the ACCEPT_ANY_FIX toggle.
     // This removes the need for a human to flip the dashboard toggle before the
     // bot can apply a patch — the bot heals itself end-to-end.
-    const acceptAnyFix = executiveMode || isAcceptAnyFixSession() || !!options?.autoApply;
-    if (executiveMode) {
-      log('EXECUTIVE PRIVILEGES ACTIVE — all safety gates bypassed, targeting fastest GitHub push', 'WARN', 'self-heal');
+    const acceptAnyFix = executiveMode || isAcceptAnyFixSession() || !!options?.autoApply || unrestricted;
+    if (executiveMode || unrestricted) {
+      log((unrestricted ? '🚨 RUSH MODE (unrestricted)' : 'EXECUTIVE PRIVILEGES') + ' ACTIVE — all safety gates bypassed, targeting fastest GitHub push', 'WARN', 'self-heal');
     } else if (acceptAnyFix) {
       log('ACCEPT_ANY_FIX active — audit/consensus skipped, other safety nets retained', 'INFO', 'self-heal');
     }
@@ -1617,7 +1634,7 @@ async function performSelfHeal(options?: SelfHealOptions) {
     // 6. Minimize diffs before staging (B3)
     //    Skipped in EXECUTIVE_MODE — speed over size.
     try {
-      if (getCONFIG().DIFF_MINIMIZER_ENABLED && !executiveMode) {
+      if (getCONFIG().DIFF_MINIMIZER_ENABLED && !executiveMode && !unrestricted) {
         const { minimizePatch } = getDiffMinimizer();
         for (let i = 0; i < safeFixes.length; i++) {
           const filePath = path.join(SOURCE_DIR, safeFixes[i].file);
@@ -1706,7 +1723,7 @@ async function performSelfHeal(options?: SelfHealOptions) {
     //     EXECUTIVE_MODE: always promote directly, no canary observation.
     let promotedDirectly = true;
     try {
-      if (getCONFIG().CANARY_ROLLOUT_ENABLED && !executiveMode) {
+      if (getCONFIG().CANARY_ROLLOUT_ENABLED && !executiveMode && !unrestricted) {
         const canary = getCanary();
         const _stats = getProvidersStats().getStats();
         const baseline = _stats.totalActions > 0 ? _stats.errors / _stats.totalActions : 0.1;
