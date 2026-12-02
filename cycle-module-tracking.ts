@@ -24,8 +24,22 @@ async function trackModuleProgress(page: any, screenshotBase64: any) {
     if (progress) completed = true;
   } catch (_e: any) { /* non-critical, suppressed */ }
   if (!completed) {
-    const visionResult = _deps.providers?.checkModuleCompletionViaVision?.(screenshotBase64);
-    if (visionResult === true) completed = true;
+    // 2026-12-02 (TOQI await fix — the literal "Promise compared to true" bug):
+    // checkModuleCompletionViaVision is ASYNC (providers-detection-module-
+    // completion.ts:23 — returns Promise<boolean>). The old `const visionResult
+    // = ...; if (visionResult === true)` stored a Promise + compared it to true
+    // → ALWAYS false → vision-based module completion was NEVER detected →
+    // modules that reached 100% via visual cues (progress-bar fill, "Completed"
+    // overlay, checkmark) were never marked done → the bot re-did them or
+    // stalled on the completion gate. Await the completion check (the TOQI
+    // prescription: "Await completion check | Root cause: Promise compared to
+    // true | Change: Await result"). Risk: low — detection may take one vision
+    // round-trip longer. await on a non-Promise (undefined when the method is
+    // missing) is safe — resolves to undefined → undefined === true → false.
+    try {
+      const visionResult = await _deps.providers?.checkModuleCompletionViaVision?.(screenshotBase64);
+      if (visionResult === true) completed = true;
+    } catch { /* vision completion optional — DOM progress check above is primary */ }
   }
   if (completed) {
     const moduleName = await page.evaluate(() => {
