@@ -659,6 +659,16 @@ async function _fallbackToGeneralProviders(prompt: string, signal: any): Promise
     const ollama = providers.find((p: any) => p.name === 'Ollama');
     if (ollama) capped.push(ollama);
   }
+  // 2026-12-02: probe-and-warn if Ollama (the guaranteed always-free local
+  // last-resort) is absent. When every cloud provider is exhausted (402 credits,
+  // 429 rate-limits, daily limits — exactly the log's failure mode) Ollama is
+  // the only model that can still serve self-heal. If it isn't running, the
+  // factory returned null + it was silently omitted, so self-heal returns "No
+  // valid fixes" with no indication WHY the last-resort was missing. Surface it
+  // so the operator knows to start Ollama rather than chase dead cloud keys.
+  if (!capped.some((p: any) => p.name === 'Ollama')) {
+    log('Fallback: Ollama (the guaranteed last-resort) is NOT running on localhost:11434 — every cloud provider is exhausted, so self-heal will return "No valid fixes" until Ollama is started (`ollama serve` + `ollama pull qwen2.5vl:7b`).', 'WARN', 'codegen');
+  }
 
   log(`Fallback: trying ${capped.length} general provider(s): ${capped.map((p: any) => p.name).join(', ')}`, 'INFO', 'codegen');
 
@@ -677,7 +687,14 @@ async function _fallbackToGeneralProviders(prompt: string, signal: any): Promise
         null,           // no image -- codegen is text-only
         prompt,
         signal,
-        { validate: false },
+        // 2026-12-02: pass maxRetries:2 so z.ai / Cloudflare / Groq actually retry
+        // on rate-limit / empty_response instead of "max 0 retries exceeded
+        // (attempt 1/0)". The vision pipeline passes maxRetries:2
+        // (providers-vision-pipeline.ts:275); the codegen fallback omitted it →
+        // options.maxRetries was undefined → the ?? 0 / default-0 paths in
+        // providers-base.retryWithBackoff won → every fallback provider failed on
+        // the first 429/empty, so self-heal got "No valid fixes from N models".
+        { validate: false, maxRetries: 2 },
       );
       const latency = Date.now() - start;
 
@@ -711,31 +728,62 @@ async function _fallbackToGeneralProviders(prompt: string, signal: any): Promise
       // general providers fail, so retry with a progressively truncated prompt
       // (halve down to ~800 chars) until it fits. A recovered fix is treated as
       // a normal success; only if all truncations fail do we record the failure.
-      const isContextLen = /context length|prompt is longer|too long/i.test(String(err.message || err));
+      // 2026-12-02: broaden the trigger to request-too-large errors too (Groq
+      // 413 "Request too large ... ITPM limit 7000", generic payload_too_large).
+      // A truncated prompt is the correct response for ALL "prompt too big" class
+      // errors, not only Ollama's context-length 400 — this lets Groq (and any
+      // provider) recover instead of hard-failing on the first 413.
+      const isContextLen = /context length|prompt is longer|too long|request too large|payload_too_large|\b413\b|itpm/i.test(String(err.message || err));
       let recovered: any[] | null = null;
       if (isContextLen) {
-        let truncated = prompt;
-        // llava:7b has a 4096-token context (~5-6k chars incl. system + response).
-        // Plain halving from a 50k-char codegen prompt never gets under that budget
-        // (25k → 12.5k → 6.25k — all still too big), so every retry hit the same
-        // HTTP 400. Cap the FIRST retry hard at 3000 chars (definitely fits), then
-        // halve on subsequent retries. A truncated prompt lacks full code context
-        // so fixes may be weak, but this stops the context-length crash and lets
-        // Ollama actually serve as the last-resort codegen fallback.
-        const CTX_CHAR_BUDGET = 3000;
-        for (let att = 1; att <= 3 && !recovered; att++) {
-          truncated = (att === 1)
-            ? truncated.slice(0, CTX_CHAR_BUDGET)
-            : truncated.slice(0, Math.max(400, Math.floor(truncated.length / 2)));
+        // 2026-12-02 (user directive: "keep cutting down the question size until
+        // it works or find some other way for it to generate code"): aggressive
+        // progressive truncation. Start at a budget that fits a 4k-token model
+        // (~3k chars), then KEEP HALVING down to a 200-char floor across up to 8
+        // attempts — every retry shrinks the prompt until it fits. If even the
+        // tiniest slice still yields no valid fix, fall to the SKELETON path: a
+        // minimal prompt built from just the first 800 chars of context (error +
+        // URL) + a bare fix request, which fits even the smallest model + gives
+        // Ollama a genuine alternative way to produce a patch.
+        const CTX_FLOOR = 200;
+        const MAX_TRUNC_ATTEMPTS = 8;
+        let budget = 3000;
+        for (let att = 1; att <= MAX_TRUNC_ATTEMPTS && !recovered; att++) {
+          const truncated = prompt.slice(0, budget);
           if (signal?.aborted) break;
           try {
-            const rt = await provider.fn(null, truncated, signal, { validate: false });
+            const rt = await provider.fn(null, truncated, signal, { validate: false, maxRetries: 2 });
             if (rt && typeof rt === 'string' && rt.trim()) {
               const f2 = validateFixArray(parseCodegenResponse(rt));
               if (f2.length > 0) recovered = f2;
             }
           } catch (retryErr: any) {
-            log(`Fallback ${provider.name}: truncated retry ${att} failed: ${String(retryErr.message || retryErr).substring(0, 120)}`, 'DEBUG', 'codegen');
+            log(`Fallback ${provider.name}: truncated retry ${att} @${budget} chars failed: ${String(retryErr.message || retryErr).substring(0, 120)}`, 'DEBUG', 'codegen');
+          }
+          if (!recovered) budget = Math.max(CTX_FLOOR, Math.floor(budget / 2));
+        }
+        // Alternative generation path (skeleton): if every truncation failed,
+        // send a minimal prompt — just the first 800 chars of context (error +
+        // URL) + a bare fix request. This fits even the smallest model + gives
+        // Ollama a genuine alternative way to produce a patch.
+        if (!recovered && !signal?.aborted) {
+          const skeleton =
+            `You are a Node.js/TypeScript developer. A bot is failing. Error context (truncated):\n` +
+            `${prompt.slice(0, 800)}\n\n` +
+            `Propose a fix. Return a JSON array with ONE object:\n` +
+            `{"file":"<filename>","change":"<root cause + how the fix addresses it>","patch":"<unified diff starting with --- a/<file> OR complete file content>"}\n` +
+            `Return ONLY the JSON array. No markdown fences.`;
+          try {
+            const rt = await provider.fn(null, skeleton, signal, { validate: false, maxRetries: 2 });
+            if (rt && typeof rt === 'string' && rt.trim()) {
+              const f2 = validateFixArray(parseCodegenResponse(rt));
+              if (f2.length > 0) {
+                recovered = f2;
+                log(`Fallback ${provider.name}: skeleton alternative path yielded ${f2.length} fix(es)`, 'INFO', 'codegen');
+              }
+            }
+          } catch (retryErr: any) {
+            log(`Fallback ${provider.name}: skeleton alternative failed: ${String(retryErr.message || retryErr).substring(0, 120)}`, 'DEBUG', 'codegen');
           }
         }
       }
@@ -967,13 +1015,18 @@ function _getCodebaseContext(): string {
 
 function buildCodeGenPrompt(investigationData: any, errorLogs: any, feedbackInfo?: { lastError?: string; lastFixPreview?: string }) {
   const url = investigationData?.url || null;
-  // BUG FIX (2026-09-04): Increased HTML snippet from 1500 to 4000 chars.
-  // 1500 chars was too short — the AI couldn't see enough of the page structure
-  // to diagnose issues. 4000 chars covers most Flutter Web error dialogs and
-  // login page forms while staying within token budget.
-  const html = investigationData?.html ? String(investigationData.html).substring(0, 4000) : null;
+  // 2026-12-02 (user directive: "increase the character limit to an insanely
+  // high number that most likely won't be reached"): the prior 4000-char HTML
+  // + 12000-char file caps truncated the very context the model needs to
+  // diagnose (a 6166-byte file was already over the auditor's 4096 limit). Caps
+  // raised to 2,000,000 so the FULL HTML + file content reach cloud providers
+  // (which have large context windows). Ollama (small context) is handled by the
+  // aggressive truncation loop in _fallbackToGeneralProviders, which keeps
+  // halving until it fits — so raising the upstream caps does not break Ollama.
+  const CODEGEN_CHAR_CAP = 2_000_000;
+  const html = investigationData?.html ? String(investigationData.html).substring(0, CODEGEN_CHAR_CAP) : null;
   const targetFile = investigationData?.targetFile || null;
-  const fileContent = investigationData?.fileContent ? String(investigationData.fileContent).substring(0, 12000) : null;
+  const fileContent = investigationData?.fileContent ? String(investigationData.fileContent).substring(0, CODEGEN_CHAR_CAP) : null;
   const isBootTime = !!investigationData?.bootTime;
   const fileListing = investigationData?.fileListing || null;
   const importContext = investigationData?.importContext || null;
@@ -988,7 +1041,7 @@ function buildCodeGenPrompt(investigationData: any, errorLogs: any, feedbackInfo
   contextLines.push(`- Error/reason: ${errorLogs || 'Unknown recurring failure'}`);
   if (url) contextLines.push(`- Current URL: ${url}`);
   if (pageTitle) contextLines.push(`- Page title: ${pageTitle}`);
-  if (html) contextLines.push(`- HTML snippet (first 4000 chars):\n${html}`);
+  if (html) contextLines.push(`- HTML snippet (full):\n${html}`);
   if (pageText) contextLines.push(`- Visible page text: ${pageText}`);
   if (domStats) contextLines.push(`- DOM element counts: ${domStats}`);
   if (consoleErrors && Array.isArray(consoleErrors) && consoleErrors.length > 0) {
