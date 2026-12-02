@@ -95,6 +95,15 @@ const PATCHABLE_PREFIXES = [
   'cache', 'auth-auth-manager', 'config', 'browser', 'state-machine',
   'longevity-ui-recovery', 'self-heal-degradation-ladder',
   'math-problem-classifier', 'services-pix2tex',
+  // 2026-12-02 (user directive: "I just want the bot to fix itself"): the login
+  // death-loop proved the bot could NOT patch its own login code because the
+  // login orchestrator + auth strategy + proxy rotator + discussion module were
+  // NOT patchable — codegen fixes for them were silently rejected at _isPatchableFile.
+  // These are now self-patchable so the bot can repair its own login/vision/proxy/
+  // diagnosis code when runtime recovery fails. (Risk accepted per user directive.)
+  'parallel-coordinator', 'auth-strategies-microsoft', 'self-heal-ollama-discussion',
+  'network-ip-rotator', 'self-heal-codebase-context', 'self-heal-git-deploy',
+  'database', 'database-turso',
 ];
 
 function _isPatchableFile(file: string): boolean {
