@@ -95,7 +95,27 @@ let _lastGlobalRecoveryTs = 0;
 // Clear the per-worker recovery counters so future stalls start fresh.
 function _resetRecoveryStateForSuccess(): void {
   _recoveryCountPerWorker.clear();
+  _loginStagnationRuntimeAttempts = 0; // a real login clears the runtime-recovery escalation ladder
 }
+// 2026-12-02 (user directive: "I just want the bot to fix itself"): the login-
+// stuck self-heal used to short-circuit code-patching whenever a runtime verdict
+// (reload/rotate/restart) was "executed" — but executing a restart is NOT a
+// recovery if the login keeps failing. The bot stayed in a death-loop because it
+// NEVER patched its own login code. Now: runtime recovery is the FAST first
+// attempt (fixes transient stalls), but after MAX_RUNTIME_RECOVERY_ATTEMPTS
+// attempts in one stuck episode WITHOUT a successful login, skip runtime + go
+// STRAIGHT to code-patching (runCodeHeal) so the bot patches its own login/
+// vision/selectors code. Resets on a real successful login (above).
+let _loginStagnationRuntimeAttempts = 0;
+const MAX_RUNTIME_RECOVERY_ATTEMPTS = 2;
+// 2026-12-02 (user directive: "I just want the bot to fix itself"): the Ollama
+// discussion was GUESSING the login root cause ("OAuth redirect not detected"
+// conf=0.9 — a phantom: that code path never runs under vision) because it only
+// got a hint string, no real page state. _lastLoginDiagSnapshot captures the
+// actual login-page facts (URL, Flutter DOM gate, bodyLen, visible text, error)
+// at the point of failure + feeds them to BOTH the discussion + the codegen
+// tribunal (via pushSelfHealError), so the bot patches from FACTS not guesses.
+let _lastLoginDiagSnapshot: any = null;
 // Worker statuses that mean "actively progressing on a module" — if NO worker
 // is in one of these, the bot is stuck in login/browse/idle/error and making no
 // progress. Covers the all-'logging_in' pattern (the 5h log) AND oscillation
@@ -179,6 +199,11 @@ interface WorkerState {
   // same self-heal escalation paths as single-cycle mode.
   consecutiveFailures?: number;
   blankPageCounter?: number;
+  // 2026-12-02: force-direct failover guard. Set true once the worker has
+  // bypassed the proxy + recreated a direct context (blank-page streak >= 3).
+  // Prevents repeated direct-context recreation on persistent direct-blank —
+  // subsequent blanks just skip the VLM (no reload loop) → login fails → batch-4.
+  forceDirectDone?: boolean;
   // Secondary parity (2026-11-28): per-worker state for E_ZERO_PROGRESS +
   // error-rate-spike, mirroring cycle-cycle-manager's inline buffers.
   claimStartedAt?: number;
@@ -442,11 +467,25 @@ class ParallelCoordinator {
         // the parallel path only LOGGED these (cycle-cycle-manager + self-heal fed
         // the rotator, but parallel mode never did) → dead proxies were re-selected
         // every round-robin cycle, the root cause of 968 consecutive login failures.
-        if (/ERR_TUNNEL_CONNECTION_FAILED|ERR_PROXY_CONNECTION_FAILED|ERR_CONNECTION_TIMED_OUT|ERR_TIMED_OUT|ERR_CONNECTION_RESET|ERR_CONNECTION_CLOSED|ERR_EMPTY_RESPONSE/i.test(String(reason))) {
+        const _reasonStr = String(reason);
+        const _urlStr = String(req.url());
+        // 2026-12-02 (user: "screenshots pure white — page not loading"): a blank
+        // white page means the Flutter JS bundle (main.dart.js / flutter.js /
+        // canvaskit / .wasm / pdf.js) was ABORTED mid-download (net::ERR_ABORTED)
+        // by the flaky proxy. ERR_ABORTED was MISSING from the rotator regex → the
+        // offending proxy was never blacklisted for bundle aborts → the dead proxy
+        // was re-selected every cycle → bundle never mounted → blank screenshots
+        // forever. Feed ERR_ABORTED to the rotator ONLY for bundle-host URLs: a
+        // reload aborts ALL in-flight requests, so a blanket ERR_ABORTED→blacklist
+        // would flag the bot's own reloads (self-inflicted) — restrict to the
+        // bundle-abort signature so only a real proxy-blocked bundle blacklists.
+        const _isBundleUrl = /[?#&/](?:main\.dart\.js|flutter\.js|canvaskit|flutter_canvaskit|pdf\.js|pdf\.worker|\.wasm|service_worker)/i.test(_urlStr);
+        if (/ERR_TUNNEL_CONNECTION_FAILED|ERR_PROXY_CONNECTION_FAILED|ERR_CONNECTION_TIMED_OUT|ERR_TIMED_OUT|ERR_CONNECTION_RESET|ERR_CONNECTION_CLOSED|ERR_EMPTY_RESPONSE/i.test(_reasonStr)
+            || (_isBundleUrl && /ERR_ABORTED/i.test(_reasonStr))) {
           try {
             const ipRot = require('./network-ip-rotator');
             if (typeof ipRot.recordNetworkError === 'function') {
-              ipRot.recordNetworkError(new Error(String(reason)), { url: req.url() });
+              ipRot.recordNetworkError(new Error(_reasonStr), { url: _urlStr });
             }
           } catch { /* rotator optional */ }
         }
@@ -551,7 +590,16 @@ class ParallelCoordinator {
             _loginStagnationHealRunning = true;
             _lastLoginStagnationHealTs = Date.now();
             log('[PARALLEL] ' + _globalLoginFailures + ' consecutive login failures — triggering self-heal + 3-Ollama discussion (login-stuck is invisible to the cycle-manager triggers)', 'WARN', 'parallel');
-            try { require('./self-heal').pushSelfHealError?.('login_stuck: ' + _globalLoginFailures + ' consecutive login failures across workers — app not mounting / credentials not typed', 'parallel-coordinator'); } catch {}
+            // 2026-12-02: build a REAL-diagnostics string from the last failed login
+            // page (_lastLoginDiagSnapshot, captured in _ensureLoggedIn's catch). This
+            // is fed to BOTH the discussion problem + pushSelfHealError (which the
+            // codegen tribunal reads) so the bot patches from FACTS, not the prior
+            // hallucinated "OAuth redirect not detected" guess.
+            const _diag = _lastLoginDiagSnapshot;
+            const _diagStr = _diag
+              ? ` REAL PAGE DIAGNOSTICS (last failed login — patch from THESE facts): url=${_diag.url} flutter-view=${_diag.flutterView} flt-glass-pane=${_diag.fltGlassPane} bodyLen=${_diag.bodyLen} err="${_diag.err}" visibleText="${String(_diag.visibleText).slice(0, 200)}". Interpretation: if flutter-view=false OR bodyLen<3000 → the Flutter app bundle is NOT mounting (proxy blocking the bundle / net error / blank page → rotate proxy or reload). if flutter-view=true + bodyLen>3000 but login still fails → the VLM is not finding/typing the email/password field (selector/prompt code bug → patch providers-vision-pipeline / selectors- / providers-prompts). Do NOT propose "OAuth redirect" — that code path never runs under vision.`
+              : ' (page diagnostics unavailable — the failure may be before navigation completed; propose rotate proxy or reload page as a runtime action, or patch the login code if you suspect a selector/prompt bug).';
+            try { require('./self-heal').pushSelfHealError?.('login_stuck: ' + _globalLoginFailures + ' consecutive login failures across workers.' + _diagStr, 'parallel-coordinator'); } catch {}
             // v2 (2026-12-01): wire the discussion quorum → _executeRuntimeRecovery,
             // mirroring the blank-page pattern at ~:1027. Previously this path
             // only LOGGED the verdict (pushSelfHealError) + then ran the code-
@@ -578,59 +626,68 @@ class ParallelCoordinator {
               const discussion = require('./self-heal-ollama-discussion');
               if (discussion?.runOllamaDiscussion) {
                 discussion.runOllamaDiscussion({
-                  problem: _globalLoginFailures + ' consecutive login failures — the bot cannot get past the login page. Identify the root cause (Flutter app not mounting? OAuth redirect not detected? VLM not finding the email/password field? proxy blocking the bundle?) and propose ONE concrete runtime action to recover (restart worker / reload page / rotate proxy).',
+                  problem: _globalLoginFailures + ' consecutive login failures — the bot cannot get past the login page.' + _diagStr + ' Propose ONE concrete runtime action to recover (restart worker / reload page / rotate proxy) OR, if the diagnostics point to a code bug (VLM selectors/prompts), say "code patch needed" so the bot patches its own login code.',
                 }).then(async (v: any) => {
                     try { require('./self-heal').pushSelfHealError?.('login_stuck_discussion: ' + v.summary, 'parallel-coordinator'); } catch {}
                     if (v && v.quorum && typeof v.proposedFix === 'string' && v.proposedFix) {
-                      // Recover EVERY worker currently stuck in login/idle — the
-                      // failure is global, not per-worker. _executeRuntimeRecovery
-                      // classifies the verdict (rotate proxy / restart worker /
-                      // reload page) + executes it.
-                      let recoveredAny = false;
-                      let cooldownAny = false;
-                      try {
-                        for (const [wid, w] of this.workers) {
-                          if (!w) continue;
-                          const st = (w as any).status;
-                          if (st === 'logging_in' || st === 'idle') {
-                            try {
-                              const r = await this._executeRuntimeRecovery(w, wid, v.proposedFix);
-                              if (r && r.ok) {
-                                recoveredAny = true;
-                                log(`[PARALLEL] Login-stuck verdict EXECUTED on WORKER-${wid} (${r.action}) — fix="${String(v.proposedFix).slice(0, 120)}" conf=${v.confidence}`, 'INFO', 'parallel');
-                                try { require('./self-heal').pushSelfHealError?.(`login_stuck_recovered: runtime verdict (${r.action}) executed for worker ${wid}`, 'parallel-coordinator'); } catch {}
-                              } else if (r && (r.action === 'cooldown' || r.action === 'recovery-cap')) {
-                                // The verdict IS actionable (rotate/restart) — it is just
-                                // rate-limited by the recovery circuit breaker. Do NOT fall
-                                // through to code-patching (a login/proxy/runtime problem is
-                                // not a code bug) + do NOT claim a fake recovery.
-                                cooldownAny = true;
+                      // 2026-12-02 (user directive: "I just want the bot to fix itself"):
+                      // runtime recovery (reload/rotate/restart) is the FAST first attempt
+                      // — it fixes transient stalls. But executing a restart is NOT a
+                      // recovery if the login keeps failing, and the prior code short-
+                      // circuited code-patching whenever recoveredAny was true → the bot
+                      // NEVER patched its own login code → death-loop. Now: try runtime
+                      // recovery for at most MAX_RUNTIME_RECOVERY_ATTEMPTS attempts per
+                      // stuck episode; after that, skip runtime + go STRAIGHT to code-
+                      // patching (runCodeHeal) so the bot patches its own login/vision/
+                      // selectors code. Resets on a real successful login.
+                      if (_loginStagnationRuntimeAttempts < MAX_RUNTIME_RECOVERY_ATTEMPTS) {
+                        _loginStagnationRuntimeAttempts++;
+                        let recoveredAny = false;
+                        let cooldownAny = false;
+                        try {
+                          for (const [wid, w] of this.workers) {
+                            if (!w) continue;
+                            const st = (w as any).status;
+                            if (st === 'logging_in' || st === 'idle') {
+                              try {
+                                const r = await this._executeRuntimeRecovery(w, wid, v.proposedFix);
+                                if (r && r.ok) {
+                                  recoveredAny = true;
+                                  log(`[PARALLEL] Login-stuck verdict EXECUTED on WORKER-${wid} (${r.action}) — fix="${String(v.proposedFix).slice(0, 120)}" conf=${v.confidence}`, 'INFO', 'parallel');
+                                  try { require('./self-heal').pushSelfHealError?.(`login_stuck_recovered: runtime verdict (${r.action}) executed for worker ${wid}`, 'parallel-coordinator'); } catch {}
+                                } else if (r && (r.action === 'cooldown' || r.action === 'recovery-cap')) {
+                                  cooldownAny = true;
+                                }
+                              } catch (recErr: any) {
+                                log(`[PARALLEL] Login-stuck recovery failed on WORKER-${wid}: ${recErr?.message || recErr}`, 'WARN', 'parallel');
                               }
-                            } catch (recErr: any) {
-                              log(`[PARALLEL] Login-stuck recovery failed on WORKER-${wid}: ${recErr?.message || recErr}`, 'WARN', 'parallel');
                             }
                           }
+                        } catch (iterErr: any) {
+                          log('[PARALLEL] Login-stuck recovery iteration error: ' + (iterErr?.message || iterErr), 'WARN', 'parallel');
                         }
-                      } catch (iterErr: any) {
-                        log('[PARALLEL] Login-stuck recovery iteration error: ' + (iterErr?.message || iterErr), 'WARN', 'parallel');
+                        // 2026-12-02: a restart that doesn't produce a successful login is NOT
+                        // a recovery. Only the FAST path returns (runtime applied AND attempts
+                        // remain — let the next 6-min cycle confirm a real login). If runtime
+                        // was capped/cooldown (circuit breaker) OR didn't recover any worker,
+                        // the runtime path is exhausted → ESCALATE to code-patching now.
+                        if (recoveredAny && _loginStagnationRuntimeAttempts < MAX_RUNTIME_RECOVERY_ATTEMPTS) {
+                          log(`[PARALLEL] Login-stuck runtime recovery applied (attempt ${_loginStagnationRuntimeAttempts}/${MAX_RUNTIME_RECOVERY_ATTEMPTS}) — verdict executed; waiting for the next cycle to confirm a real login before escalating to code-patching.`, 'INFO', 'parallel');
+                          _loginStagnationHealRunning = false;
+                          return;
+                        }
+                        if (cooldownAny) {
+                          log(`[PARALLEL] Login-stuck recovery rate-limited/capped by the circuit breaker (attempt ${_loginStagnationRuntimeAttempts}/${MAX_RUNTIME_RECOVERY_ATTEMPTS}) — runtime path exhausted; ESCALATING to code-patching self-heal so the bot patches its own login code.`, 'WARN', 'parallel');
+                        } else {
+                          log(`[PARALLEL] Login-stuck runtime recovery did not produce a confirmed login (attempt ${_loginStagnationRuntimeAttempts}/${MAX_RUNTIME_RECOVERY_ATTEMPTS}) — ESCALATING to code-patching self-heal so the bot patches its own login/vision/selectors code.`, 'WARN', 'parallel');
+                        }
+                        try { require('./self-heal').pushSelfHealError?.(`login_stuck_escalate_codepatch: ${_loginStagnationRuntimeAttempts} runtime attempt(s) failed — escalating to code-patching`, 'parallel-coordinator'); } catch {}
+                        // fall through to runCodeHeal() below
+                      } else {
+                        log(`[PARALLEL] Login-stuck: ${_loginStagnationRuntimeAttempts} runtime recovery attempt(s) already made this episode without a successful login — ESCALATING directly to code-patching self-heal (the bot patches its own login code). fix="${String(v.proposedFix).slice(0, 120)}"`, 'WARN', 'parallel');
+                        try { require('./self-heal').pushSelfHealError?.(`login_stuck_escalate_codepatch: ${_loginStagnationRuntimeAttempts} runtime attempts already made — escalating directly to code-patching`, 'parallel-coordinator'); } catch {}
+                        // fall through to runCodeHeal() below
                       }
-                      if (recoveredAny) {
-                        // 2026-12-02: do NOT reset _globalLoginFailures here. A restart that
-                        // has not yet produced a successful login is NOT a recovery — resetting
-                        // the counter re-armed the 8-failure gate instantly, which (with no
-                        // per-worker cooldown) drove the 333-execution/29s churn. The counter
-                        // resets naturally on a real successful login below (line ~598). The
-                        // _lastLoginStagnationHealTs cooldown (6 min) gates the next attempt.
-                        log('[PARALLEL] Login-stuck runtime recovery applied — verdict executed; the failure counter resets only on a real successful login. Skipping code-patching self-heal.', 'INFO', 'parallel');
-                        _loginStagnationHealRunning = false;
-                        return;
-                      }
-                      if (cooldownAny) {
-                        log('[PARALLEL] Login-stuck recovery rate-limited by the circuit breaker (cooldown/cap) — waiting for the login backoff; no code-patching self-heal (a runtime/proxy problem is not a code bug).', 'INFO', 'parallel');
-                        _loginStagnationHealRunning = false;
-                        return;
-                      }
-                      log('[PARALLEL] Login-stuck verdict not actionable (fix="' + String(v.proposedFix).slice(0, 120) + '") — falling back to code-patching self-heal', 'WARN', 'parallel');
                     } else if (v && v.quorum) {
                       log('[PARALLEL] Login-stuck discussion reached quorum but proposed no runtime action — falling back to code-patching self-heal', 'DEBUG', 'parallel');
                     } else {
@@ -899,7 +956,31 @@ class ParallelCoordinator {
       return true;
     } catch (err: any) {
       failure = err;
-      log(`[WORKER-${id}] Login check failed`, 'WARN', 'parallel');
+      // 2026-12-02 (user directive: "I just want the bot to fix itself"): capture
+      // REAL login-page diagnostics so the discussion + codegen tribunal patch from
+      // FACTS, not guesses. The prior discussion only got a hint string → the model
+      // echoed "OAuth redirect not detected" conf=0.9 (a phantom — that path never
+      // runs under vision). Capture URL, Flutter DOM gate (flutter-view/flt-glass-
+      // pane/bodyLen), visible text, + the error; store in _lastLoginDiagSnapshot
+      // (read by the discussion problem + pushSelfHealError below).
+      try {
+        const snap: any = await worker.page.evaluate(() => {
+          const fv = !!document.querySelector('flutter-view');
+          const gp = !!document.querySelector('flt-glass-pane');
+          const bodyLen = document.body ? document.body.innerHTML.length : 0;
+          const visible = (document.body ? document.body.innerText : '').slice(0, 400);
+          return { url: location.href, flutterView: fv, fltGlassPane: gp, bodyLen, visibleText: visible };
+        }).catch(() => null);
+        if (snap) {
+          snap.err = String(err?.message || err).slice(0, 300);
+          _lastLoginDiagSnapshot = snap;
+          log(`[WORKER-${id}] Login check failed — DIAGNOSTICS: url=${snap.url} flutter-view=${snap.flutterView} flt-glass-pane=${snap.fltGlassPane} bodyLen=${snap.bodyLen} err="${snap.err}" visible="${String(snap.visibleText).slice(0, 120)}"`, 'WARN', 'parallel');
+        } else {
+          log(`[WORKER-${id}] Login check failed: ${String(err?.message || err).slice(0, 200)} (page diagnostics unavailable)`, 'WARN', 'parallel');
+        }
+      } catch (diagErr) {
+        log(`[WORKER-${id}] Login check failed: ${String(err?.message || err).slice(0, 200)}`, 'WARN', 'parallel');
+      }
       return false;
     } finally {
       diag?.finish(outcome, failure);
@@ -1085,18 +1166,112 @@ class ParallelCoordinator {
       try {
         await _preScreenshot(worker, worker.id);
         let shot = await worker.page.screenshot({ type: 'jpeg', quality: 80 });
-        // v2 (2026-12-01): screenshot validity check. A blank/white screenshot
-        // (the "blank for months" symptom) is < ~3000 bytes at jpeg quality 80.
-        // If the first capture is blank, the Flutter canvas hasn't painted yet —
-        // wait for a real render signal + retake (up to 3 tries). Mirrors the
-        // check in cycle-cycle-manager.ts:2483-2493. Without this, blank shots
-        // were fed straight to the VLM → hallucinated cards → reload loop → blank.
-        for (let _shotAttempt = 0; _shotAttempt < 3 && shot && shot.length < 3000; _shotAttempt++) {
-          log(`[WORKER-${id}] Vision login: screenshot blank (${shot.length} bytes < 3000) — waiting for paint before retake (attempt ${_shotAttempt + 1}/3)`, 'WARN', 'parallel');
+        // 2026-12-02 (user report: "screenshots are pure white — page not loading"):
+        // the v2 byte-size check (< 3000 bytes) MISSES a pure-white 1280×800 JPEG
+        // at q80 (~5-15KB) → the blank image PASSED the check + was fed straight to
+        // the VLM → hallucinated cards / failed sign-in probes → login death-loop.
+        // Replace it with the REAL pixel-variance check from cycle-auth-guard
+        // (_isPageBlank: PNG-sample ~35 pixels, maxStd<3 per RGB channel = blank —
+        // correctly detects solid-white/black/uniform pages). On blank: wait for
+        // Flutter render + retake (up to 3). If STILL blank, the Flutter bundle is
+        // NOT mounting (proxy blocking the bundle / net::ERR_ABORTED / app server
+        // down) — escalate: increment blankPageCounter (NOW REACHABLE — previously
+        // only incremented in the cards.length>0 branch, which never fires on a
+        // white screenshot since the VLM returns 0 cards → fell through to the
+        // sign-in probes → break, with blankPageCounter NEVER incremented → the
+        // >=2 reload + >=5 self-heal were structurally unreachable), reload with
+        // bypassCache + re-wait (FIXES the re-blank bug: the old code screenshotted
+        // immediately after reload, before the multi-MB Flutter bundle re-downloaded
+        // → re-blank), and CONTINUE (do NOT feed the blank image to the VLM). A
+        // non-blank capture resets the blank streak. The login-stuck ladder (batch-4)
+        // then escalates to code-patching with REAL diagnostics (flutter-view/bodyLen
+        // + this blank-screenshot signal) once runtime recovery fails.
+        let _blankGuard: any;
+        try { _blankGuard = require('./cycle-auth-guard'); } catch { _blankGuard = null; }
+        let _isBlank = false;
+        try { _isBlank = (_blankGuard && typeof _blankGuard._isPageBlank === 'function') ? await _blankGuard._isPageBlank(worker.page) : !!(shot && shot.length < 3000); } catch { _isBlank = !!(shot && shot.length < 3000); }
+        for (let _shotAttempt = 0; _shotAttempt < 3 && _isBlank; _shotAttempt++) {
+          log(`[WORKER-${id}] Vision login: screenshot BLANK (pure white / no paint) — waiting for Flutter render before retake (attempt ${_shotAttempt + 1}/3)`, 'WARN', 'parallel');
           try { await this._waitForFlutterRender(worker.page, id, 15000); } catch {}
           try { await _preScreenshot(worker, worker.id); } catch {}
-          shot = await worker.page.screenshot({ type: 'jpeg', quality: 80 });
+          try { shot = await worker.page.screenshot({ type: 'jpeg', quality: 80 }); } catch {}
+          try { _isBlank = (_blankGuard && typeof _blankGuard._isPageBlank === 'function') ? await _blankGuard._isPageBlank(worker.page) : !!(shot && shot.length < 3000); } catch { _isBlank = false; }
         }
+        if (_isBlank) {
+          // Still blank after 3 retakes — the Flutter bundle is not mounting.
+          // Escalate + skip the VLM (do NOT feed it a blank image).
+          worker.blankPageCounter = (worker.blankPageCounter || 0) + 1;
+          const _blankN = worker.blankPageCounter;
+          log(`[WORKER-${id}] Vision login: screenshot STILL BLANK after 3 retakes — Flutter bundle not mounting (blank-page streak: ${_blankN}); NOT feeding VLM; escalating.`, 'WARN', 'parallel');
+          try { require('./self-heal').pushSelfHealError?.(`blank_screenshot: worker ${id} — Flutter bundle not mounting (pure-white screenshot, streak ${_blankN}); likely proxy blocking the bundle (net::ERR_ABORTED) or app server down. Rotate proxy / go direct / hard reload.`, 'parallel-coordinator'); } catch {}
+          // 2026-12-02 (user: "if proxy-bundle continues to fail, just skip to a
+          // direct connection"): 3 consecutive blanks surviving the ≥2 reload
+          // means the Flutter bundle is NOT mounting through the proxy (the proxy
+          // keeps aborting main.dart.js / canvaskit — net::ERR_ABORTED, now
+          // blacklisted per batch-5). Stop rotating + go DIRECT, once per worker:
+          // bypassProxy() (sets __proxyDisabled=true — permanent for the session;
+          // _rotateProxy respects the bypass guard at network-ip-rotator.ts:811 +
+          // ensureValidProxy returns 'direct' indefinitely while bypassed, so
+          // nothing auto-flips back to a dead proxy), then recreate the worker
+          // context WITHOUT a proxy field (in per-context launch mode a context
+          // with no proxy: field = direct — mirrors the sign-in-stuck relaunch at
+          // :1421), re-add the fingerprint/pdf.js spoof init script (without it
+          // headless Chromium advertises the Chrome PDF Plugin → "pdfjsLib is not
+          // defined" → blank canvas), re-navigate to APP_URL + wait for the bundle.
+          // If the proxy was the cause, the bundle now mounts direct → login
+          // proceeds. If direct ALSO fails (app server down / direct IP banned),
+          // the batch-4 login-stuck ladder escalates to code-patching. Guarded by
+          // worker.forceDirectDone so it fires once; subsequent blanks just skip
+          // the VLM (no reload loop) → login fails → batch-4.
+          if (_blankN >= 3 && !worker.forceDirectDone && worker.page) {
+            worker.forceDirectDone = true;
+            try {
+              const ipRot = require('./network-ip-rotator');
+              if (typeof ipRot.bypassProxy === 'function') {
+                ipRot.bypassProxy(`blank-page streak ${_blankN} — proxy keeps blocking the Flutter bundle (net::ERR_ABORTED); skipping to direct connection (permanent for session)`);
+              }
+            } catch { /* rotator optional */ }
+            log(`[WORKER-${id}] Blank-page escalation: ${_blankN} streak — forcing DIRECT connection (bypassProxy + recreate worker context, no proxy field)`, 'WARN', 'parallel');
+            try { require('./self-heal').pushSelfHealError?.(`force_direct: worker ${id} — proxy kept blocking the Flutter bundle (blank streak ${_blankN}); bypassed proxy + recreated direct context`, 'parallel-coordinator'); } catch {}
+            try {
+              try { await worker.page?.close?.().catch(() => {}); } catch {}
+              try { await worker.context?.close?.().catch(() => {}); } catch {}
+              const context = await this.browser.newContext({
+                viewport: { width: 1280, height: 800 },
+                userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+              });
+              const page = await context.newPage();
+              try { const spoof = this.browserManager?.getFingerprintSpoofScript?.(); if (spoof) await page.addInitScript(spoof); } catch {}
+              page.setDefaultTimeout(30000);
+              page.setDefaultNavigationTimeout(120000);
+              worker.context = context;
+              worker.page = page;
+              await page.goto(cfg.APP_URL, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+              try { await this._waitForFlutterRender(worker.page, id, 60000); } catch {}
+            } catch (directErr: any) {
+              log(`[WORKER-${id}] Blank-page escalation: direct-context recreate failed: ${directErr?.message || directErr}`, 'ERROR', 'parallel');
+            }
+            // Reset the blank streak so the DIRECT bundle is evaluated fresh (a
+            // successful direct mount resets to 0 via the non-blank path; if direct
+            // also blanks, the streak rebuilds but forceDirectDone stays true → no
+            // reload loop, just skip-VLM until the login fails → batch-4 ladder).
+            worker.blankPageCounter = 0;
+            continue; // next step re-screenshots the direct context
+          }
+          if (_blankN >= 2 && !worker.forceDirectDone && worker.page) {
+            try {
+              await worker.page.reload({ waitUntil: 'domcontentloaded', timeout: 30000, bypassCache: true }).catch(() => {});
+              // FIX the re-blank bug: wait for render AFTER the reload before the
+              // next screenshot. The old code screenshotted immediately → re-blank
+              // because the multi-MB Flutter bundle hadn't re-downloaded yet.
+              try { await this._waitForFlutterRender(worker.page, id, 30000); } catch {}
+            } catch {}
+            log(`[WORKER-${id}] Blank-page escalation: reloaded (bypassCache) + waited for render (streak ${_blankN})`, 'WARN', 'parallel');
+          }
+          continue; // do NOT feed the blank image to the VLM — next step re-screenshots
+        }
+        // Non-blank capture — a real render. Reset the blank-page streak.
+        worker.blankPageCounter = 0;
         b64 = shot.toString('base64');
         // Ship every vision-login screenshot to the external dashboard app
         // (automa-dashboard) via POST /api/screenshot. The dashboard client
