@@ -150,7 +150,14 @@ function OllamaProvider() {
         config.endpoint, apiKey, model, base64Image, prompt, 'Ollama',
         { signal, maxTokens: options.maxTokens, temperature: options.temperature ?? 0.1, timeoutMs: 0, responseFormat: { type: 'json_object' } }
       ),
-      { providerName: 'Ollama', signal, maxRetries: options.maxRetries ?? 2, baseDelay: 2000 }
+      { providerName: 'Ollama', signal, maxRetries: options.maxRetries ?? 8, baseDelay: 2000 }
+      // ^ maxRetries 8 (was 2) — Ollama is LOCAL (localhost:11434), free, and the
+      // bot's primary vision/code-review provider. Giving up after 2 retries
+      // (the old default) meant a transient local hiccup → "Retry exhausted for
+      // Ollama" → the vision tribunal + codegen fallback lost their most
+      // reliable provider. 8 retries × ~2s base ≈ 20s of tolerance for a local
+      // model that's just loading/warming. User directive: "We have Ollama so
+      // there is no reason for it to fail."
     );
 
     if (options.validate === false) return rawContent;
