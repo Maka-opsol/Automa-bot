@@ -17,8 +17,15 @@ const STATES = {
   HALF_OPEN: 'HALF_OPEN'
 };
 
-const BASE_BACKOFF_MS = 30 * 60 * 1000; // 30 minutes
-const MAX_BACKOFF_MS = 24 * 60 * 60 * 1000; // 24 hours
+// 2026-12-03: env-tunable backoff. The hardcoded 30min × 2^opens reached 120min
+// at 2 opens — in the logs this blocked EVERY heal (Rush Mode + login-stuck
+// escalation) for 2 hours while the bot made zero progress. Rush Mode now resets
+// the breaker before its loop (parallel-coordinator _runRushMode) + bypasses it
+// for unrestricted heals (wrapPerformSelfHeal), but for NORMAL heals an operator
+// can now cap the base backoff via HEALER_CB_BASE_BACKOFF_MS (e.g. 300000 = 5min)
+// so a bot in dire straits isn't locked out for hours. Default stays 30min.
+const BASE_BACKOFF_MS = Math.max(60000, parseInt(String(process.env.HEALER_CB_BASE_BACKOFF_MS || ''), 10) || (30 * 60 * 1000)); // default 30 min, min 1 min
+const MAX_BACKOFF_MS = Math.max(BASE_BACKOFF_MS, parseInt(String(process.env.HEALER_CB_MAX_BACKOFF_MS || ''), 10) || (24 * 60 * 60 * 1000)); // default 24h
 const DEFAULT_SLIDING_WINDOW = 10;
 const DEFAULT_FAILURE_RATE = 0.6;
 
@@ -337,24 +344,40 @@ class HealerCircuitBreaker {
     const self = this;
     return async function wrappedPerformSelfHeal(...args: any[]) {
       try {
-        const check = self.canAttemptHeal();
-        if (!check.allowed) {
-          log(`Heal blocked by circuit breaker: ${check.reason}`, 'WARN', 'healer-cb');
-          return false;
+        // 2026-12-03: Rush Mode bypass. unrestricted heals (Self-heal Rush Mode —
+        // the bot is making zero progress + the user authorized unrestricted
+        // patching: "the bot has to do things that to the uninitiated mind would
+        // be deemed as risky") skip the breaker ENTIRELY. The breaker exists to
+        // prevent heal storms, but Rush Mode IS an authorized heal storm. Without
+        // this bypass, the breaker's 120-min backoff (BASE_BACKOFF_MS * 2^opens)
+        // blocked EVERY Rush Mode patch in the 2026-12-03 logs — Rush Mode fired
+        // 12+ times + never applied a single patch. Also skip recordHealResult
+        // for unrestricted heals so a Rush Mode failure doesn't OPEN the breaker
+        // + poison it for the normal heals that follow.
+        const _unrestricted = args[0]?.unrestricted === true;
+        if (_unrestricted) {
+          log('🚨 RUSH MODE: healer circuit breaker BYPASSED (unrestricted heal — user-authorized); calling performSelfHeal directly', 'WARN', 'healer-cb');
+        } else {
+          const check = self.canAttemptHeal();
+          if (!check.allowed) {
+            log(`Heal blocked by circuit breaker: ${check.reason}`, 'WARN', 'healer-cb');
+            return false;
+          }
+          log('Heal attempt permitted by circuit breaker, calling original performSelfHeal', 'DEBUG', 'healer-cb');
         }
-
-        log('Heal attempt permitted by circuit breaker, calling original performSelfHeal', 'DEBUG', 'healer-cb');
 // @ts-expect-error
         const result = await originalFn.apply(this, args);
         const success = result === true;
-
-        self.recordHealResult(success);
-        log(`Heal attempt result recorded: ${success ? 'SUCCESS' : 'FAILURE'}`, success ? 'INFO' : 'WARN', 'healer-cb');
-
+        if (!_unrestricted) {
+          self.recordHealResult(success);
+          log(`Heal attempt result recorded: ${success ? 'SUCCESS' : 'FAILURE'}`, success ? 'INFO' : 'WARN', 'healer-cb');
+        } else {
+          log(`🚨 RUSH MODE heal result: ${success ? 'SUCCESS' : 'FAILURE'} (not recorded — breaker state untouched for normal heals)`, success ? 'INFO' : 'WARN', 'healer-cb');
+        }
         return result;
       } catch (err: any) {
         logError('Error in wrapped performSelfHeal', err);
-        self.recordHealResult(false);
+        if (!args[0]?.unrestricted) self.recordHealResult(false);
         return false;
       }
     };
