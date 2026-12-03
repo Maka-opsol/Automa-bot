@@ -133,12 +133,16 @@ async function _runRushMode(): Promise<void> {
     // watch-phase flag here so Phase 2 starts clean.
     _rushModeNonBlankLoads = 0;
     _rushModeInWatchPhase = false;
+    let patchesApplied = 0; // 2026-12-03: track REAL patch count. performSelfHeal returns true on success, false on 0-fixes (codegen exhausted). The prior code logged "10 patches applied" even when every call returned false — a lie that masked the failure + spun a 30-min watch for progress that couldn't come (the live logs showed all cloud codegen 402/429/daily-limit + Ollama 0 fixes, yet "10 patches applied" was logged).
     for (let i = 1; i <= 10 && _rushModeActive; i++) {
       try {
         const selfHealMod = require('./self-heal');
         try { selfHealMod.pushSelfHealError?.('rush_mode round ' + round + ' patch ' + i + '/10 — bot stuck (blank/no-progress/no-state-shift); generate an unrestricted fix for the most recent error', 'parallel-coordinator'); } catch {}
         const fn = selfHealMod.performSelfHeal;
-        if (typeof fn === 'function') await fn.call(selfHealMod, { skipRuntimeHeal: true, autoApply: true, unrestricted: true });
+        if (typeof fn === 'function') {
+          const _result = await fn.call(selfHealMod, { skipRuntimeHeal: true, autoApply: true, unrestricted: true });
+          if (_result === true) patchesApplied++;
+        }
       } catch (e: any) { log('[PARALLEL] Rush patch ' + i + '/10 failed: ' + (e?.message || e), 'WARN', 'parallel'); }
       _syncModuleClock();
       // Only a MODULE completion is a strong-enough signal to cut the 10-patch
@@ -152,6 +156,32 @@ async function _runRushMode(): Promise<void> {
       }
       await new Promise(r => setTimeout(r, 5000)); // pace — don't hammer codegen + GitHub API
     }
+    // 2026-12-03: if 0 code patches were applied this round (codegen exhausted —
+    // all cloud providers 402/429/daily-limit + Ollama 0 fixes, exactly the live
+    // logs), DON'T enter the 30-min progress watch: nothing changed, so no progress
+    // can come, + the watch just burns 30 min before "no progress → 10 more
+    // patches" (which will ALSO produce 0). Instead, run performRuntimeHeal()
+    // directly — the NON-AI self-heal path that rotates the proxy, re-enables the
+    // pool if force-direct failed, clears the blacklist + caches. This is "make
+    // the bot fix itself" without needing codegen (which is dead). Then start the
+    // next round immediately (short cooldown — codegen may un-exhaust by then +
+    // the runtime rotation may unblock the blank-page loop).
+    if (patchesApplied === 0) {
+      log('[PARALLEL] 🚨 Rush Mode round ' + round + ': 0/' + 10 + ' patches applied (codegen exhausted) — running RUNTIME RECOVERY instead of the 30-min watch (rotate proxy / re-enable pool / clear blacklist / flush caches)', 'WARN', 'parallel');
+      try {
+        const selfHealMod = require('./self-heal');
+        if (typeof selfHealMod.performRuntimeHeal === 'function') {
+          const rt = await selfHealMod.performRuntimeHeal();
+          const succ = (rt.results || []).filter((r: any) => r.healed).map((r: any) => r.avenue);
+          log('[PARALLEL] 🚨 Rush Mode runtime recovery: ' + (rt.healed ? 'SUCCESS' : 'no avenue succeeded') + (succ.length ? ' via ' + succ.join(', ') : ''), rt.healed ? 'INFO' : 'WARN', 'parallel');
+        }
+      } catch (rtErr: any) { log('[PARALLEL] Rush Mode runtime recovery threw: ' + (rtErr?.message || rtErr), 'WARN', 'parallel'); }
+      // A module completed during runtime recovery is real progress → exit.
+      _syncModuleClock();
+      if (_lastModuleCompletedAt > 0) { log('[PARALLEL] 🚨 Rush Mode: a module completed during runtime recovery — EXITING', 'INFO', 'parallel'); return; }
+      await new Promise(r => setTimeout(r, 15000)); // short cooldown before the next round
+      continue; // next round — do NOT enter the 30-min watch on 0 patches
+    }
     // Phase 2: 30-min progress watch. The normal worker loops + heartbeat keep
     // running (Rush Mode is async fire-and-forget); they update the state vars.
     _rushModeRunStartTs = Date.now();
@@ -159,7 +189,7 @@ async function _runRushMode(): Promise<void> {
     _rushModeInWatchPhase = true; // gate the non-blank bump at the capture site
     const watchModuleTs = _lastModuleCompletedAt;
     const watchStateTs = _lastStateShiftAt;
-    log('[PARALLEL] 🚨 Rush Mode: 10 patches applied — watching for progress for 30min (module completed / state shifted / 5 non-blank loads after an action)', 'INFO', 'parallel');
+    log('[PARALLEL] 🚨 Rush Mode: ' + patchesApplied + '/10 patches applied — watching for progress for 30min (module completed / state shifted / 5 non-blank loads after an action)', 'INFO', 'parallel');
     while (_rushModeActive && (Date.now() - _rushModeRunStartTs) < 1800000) {
       await new Promise(r => setTimeout(r, 60000));
       _syncModuleClock();
@@ -313,6 +343,12 @@ interface WorkerState {
   // Prevents repeated direct-context recreation on persistent direct-blank —
   // subsequent blanks just skip the VLM (no reload loop) → login fails → batch-4.
   forceDirectDone?: boolean;
+  // 2026-12-03: hard-restart guard. Set true once the worker has done a HARD
+  // restart (fresh context + cleared cookies + rotated UA) at blank-page streak
+  // >=8. Prevents repeated hard restarts on persistent post-restart blank —
+  // subsequent blanks just skip the VLM (no infinite restart loop) → login
+  // fails → batch-4 ladder.
+  hardRestartDone?: boolean;
   // Secondary parity (2026-11-28): per-worker state for E_ZERO_PROGRESS +
   // error-rate-spike, mirroring cycle-cycle-manager's inline buffers.
   claimStartedAt?: number;
@@ -1420,6 +1456,53 @@ class ParallelCoordinator {
           // >=2 bypassCache reload firing on EVERY blank streak ≥2 (whether proxy
           // or direct) so the bundle gets a fresh download attempt; the >=3
           // force-direct stays gated (don't recreate the context repeatedly).
+          // 2026-12-03: HARD worker restart at streak >=8. The >=2 reload + the
+          // >=3 force-direct already fired (forceDirectDone=true) but the streak
+          // kept climbing (live logs: streak 8 → 11 → 13 → 21) — the page/context
+          // is in a corrupted state that reload can't fix (stale service worker,
+          // poisoned cookies/cache, a hung renderer, or a fingerprint challenge
+          // serving a blank). Close the page + context, create a FRESH context
+          // with cleared storage (no cookies — new session) + a rotated user-agent
+          // (defeats fingerprinting), re-add the fingerprint/pdf.js spoof, re-
+          // navigate + wait for render. Guarded by worker.hardRestartDone so it
+          // fires once per worker; subsequent blanks just skip the VLM (no
+          // infinite restart loop). Resets the streak so the fresh context is
+          // evaluated clean. This is the escalation the death-loop was missing —
+          // reload + force-direct alone cannot clear a corrupted context.
+          if (_blankN >= 8 && !worker.hardRestartDone && worker.page) {
+            worker.hardRestartDone = true;
+            log(`[WORKER-${id}] Blank-page escalation: ${_blankN} streak — HARD worker restart (fresh context + cleared cookies + rotated UA)`, 'WARN', 'parallel');
+            try { require('./self-heal').pushSelfHealError?.(`hard_restart: worker ${id} — blank streak ${_blankN} survived reload + force-direct; closing page/context + recreating with cleared storage + rotated UA (corrupted state / poisoned cookies / fingerprint challenge)`, 'parallel-coordinator'); } catch {}
+            try {
+              try { await worker.page?.close?.().catch(() => {}); } catch {}
+              try { await worker.context?.close?.().catch(() => {}); } catch {}
+              // Rotated UA (different Chrome version / platform) to defeat fingerprint
+              // challenges that may be serving a blank page to a known headless UA.
+              const _uas = [
+                'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36',
+                'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36',
+                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36',
+              ];
+              const _ua = _uas[(id || 0) % _uas.length];
+              const context = await this.browser.newContext({
+                viewport: { width: 1280, height: 800 },
+                userAgent: _ua,
+                // No storageState passed → cookies/localStorage cleared (fresh session).
+              });
+              const page = await context.newPage();
+              try { const spoof = this.browserManager?.getFingerprintSpoofScript?.(); if (spoof) await page.addInitScript(spoof); } catch {}
+              page.setDefaultTimeout(30000);
+              page.setDefaultNavigationTimeout(120000);
+              worker.context = context;
+              worker.page = page;
+              await page.goto(cfg.APP_URL, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+              try { await this._waitForFlutterRender(worker.page, id, 60000); } catch {}
+            } catch (hardErr: any) {
+              log(`[WORKER-${id}] Blank-page escalation: hard restart failed: ${hardErr?.message || hardErr}`, 'ERROR', 'parallel');
+            }
+            worker.blankPageCounter = 0; // evaluate the fresh context clean
+            continue; // next step re-screenshots the fresh context
+          }
           if (_blankN >= 2 && worker.page) {
             try {
               await worker.page.reload({ waitUntil: 'domcontentloaded', timeout: 30000, bypassCache: true }).catch(() => {});
