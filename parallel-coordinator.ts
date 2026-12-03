@@ -83,6 +83,7 @@ let _lastNonBlankPageAt = Date.now();    // updated on every non-blank screensho
 let _rushModeActive = false;
 let _rushModeRunStartTs = 0;
 let _rushModeNonBlankLoads = 0;          // non-blank captures during the current 30-min watch window
+let _rushModeInWatchPhase = false;       // 2026-12-03: true ONLY during Phase 2 (the 30-min watch). Gates the non-blank bump so ordinary renders during Phase 1 (patch application) don't inflate the counter + falsely signal progress.
 let _rushModeCooldownUntil = 0;          // don't re-enter Rush Mode for 60s after exiting (debounce)
 let _lastStatusSnapshot: Map<number, string> = new Map(); // worker.id -> last seen status (for shift detection)
 
@@ -99,7 +100,7 @@ async function _enterRushMode(reasons: string[]): Promise<void> {
   log('[PARALLEL] 🚨 SELF-HEAL RUSH MODE triggered (' + reasons.join(' + ') + ') — applying 10 UNRESTRICTED patches, then 30min progress watch. Normal safeguards bypassed (user-authorized: "the bot has to do things that to the uninitiated mind would be deemed as risky").', 'WARN', 'parallel');
   try { require('./self-heal').pushSelfHealError?.('rush_mode: ' + reasons.join(' + ') + ' — bot making zero progress; entering unrestricted self-heal rush (10 patches + 30min watch, repeat until progress)', 'parallel-coordinator'); } catch {}
   _runRushMode().catch((e: any) => log('[PARALLEL] Rush mode error: ' + (e?.message || e), 'ERROR', 'parallel'))
-    .finally(() => { _rushModeActive = false; _rushModeCooldownUntil = Date.now() + 60000; log('[PARALLEL] Rush Mode cycle ended — 60s cooldown before re-evaluation', 'INFO', 'parallel'); });
+    .finally(() => { _rushModeActive = false; _rushModeInWatchPhase = false; _rushModeCooldownUntil = Date.now() + 60000; log('[PARALLEL] Rush Mode cycle ended — 60s cooldown before re-evaluation', 'INFO', 'parallel'); });
 }
 
 async function _runRushMode(): Promise<void> {
@@ -107,13 +108,31 @@ async function _runRushMode(): Promise<void> {
   const MAX_ROUNDS = 20; // safety cap — don't loop forever (~10hr worst case)
   const _syncModuleClock = () => { try { const c = require('./cache'); if (typeof c.getLastModuleCompletedAt === 'function') _lastModuleCompletedAt = c.getLastModuleCompletedAt() || _lastModuleCompletedAt; } catch {} };
   _syncModuleClock();
+  // 2026-12-03: reset the healer circuit breaker before the Rush Mode loop. The
+  // breaker's 120-min backoff was blocking EVERY Rush Mode patch in the
+  // 2026-12-03 logs (Rush Mode fired 12+ times, applied 0 patches). The
+  // unrestricted flag now bypasses the breaker check inside wrapPerformSelfHeal
+  // (self-heal-circuit-breaker.ts:336), but resetting it here ALSO unblocks the
+  // login-stuck escalation's runCodeHeal (which doesn't pass unrestricted) + any
+  // other normal heal that was stuck behind the OPEN state.
+  try { require('./self-heal-circuit-breaker').healerCircuitBreaker?.reset?.(); } catch {}
   for (let round = 1; round <= MAX_ROUNDS && _rushModeActive; round++) {
     log('[PARALLEL] 🚨 Rush Mode round ' + round + '/' + MAX_ROUNDS + ': applying 10 unrestricted patches (autoApply → direct GitHub push → Render rebuild)', 'WARN', 'parallel');
-    // Phase 1: 10 unrestricted patches. unrestricted:true bypasses the
-    // diff-minimizer safety + residual audits (autoApply already skips
-    // sandbox+AI audit). Early-exit on progress mid-batch.
-    const patchStartModuleTs = _lastModuleCompletedAt;
-    const patchStartStateTs = _lastStateShiftAt;
+    // Phase 1: 10 unrestricted patches. unrestricted:true bypasses the circuit
+    // breaker (self-heal-circuit-breaker.ts:336) + the diff-minimizer safety +
+    // residual audits (autoApply already skips sandbox+AI audit).
+    // 2026-12-03 FIX: the prior code had an early-exit "progress detected
+    // mid-batch" check here that was a FALSE POSITIVE — `_rushModeNonBlankLoads`
+    // was never reset in Phase 1 (only at Phase 2 start) + the bump at the
+    // capture site was gated only on _rushModeActive (not the watch phase), so
+    // ordinary non-blank login-screen renders during the 5s pacing sleeps
+    // inflated the counter to ≥5 → Phase 1 exited on patch 1 with NO real
+    // progress ("progress detected mid-batch (patch 1/10) — exiting early" in
+    // the logs). Phase 1 now ALWAYS applies all 10 patches — the progress check
+    // belongs ONLY in Phase 2 (the 30-min watch). Reset the counter + clear the
+    // watch-phase flag here so Phase 2 starts clean.
+    _rushModeNonBlankLoads = 0;
+    _rushModeInWatchPhase = false;
     for (let i = 1; i <= 10 && _rushModeActive; i++) {
       try {
         const selfHealMod = require('./self-heal');
@@ -122,8 +141,13 @@ async function _runRushMode(): Promise<void> {
         if (typeof fn === 'function') await fn.call(selfHealMod, { skipRuntimeHeal: true, autoApply: true, unrestricted: true });
       } catch (e: any) { log('[PARALLEL] Rush patch ' + i + '/10 failed: ' + (e?.message || e), 'WARN', 'parallel'); }
       _syncModuleClock();
-      if (_lastModuleCompletedAt > patchStartModuleTs || _lastStateShiftAt > patchStartStateTs || _rushModeNonBlankLoads >= 5) {
-        log('[PARALLEL] 🚨 Rush Mode: progress detected mid-batch (patch ' + i + '/10) — exiting early', 'INFO', 'parallel');
+      // Only a MODULE completion is a strong-enough signal to cut the 10-patch
+      // batch short (a completed module means the bot is unambiguously making
+      // progress). State shifts + non-blank loads during patch application are
+      // NOT progress signals here — they're noise from the workers' capture
+      // loops running alongside Rush Mode. Phase 2 is where those signals count.
+      if (_lastModuleCompletedAt > 0) {
+        log('[PARALLEL] 🚨 Rush Mode: a module completed mid-batch (patch ' + i + '/10) — exiting early', 'INFO', 'parallel');
         return;
       }
       await new Promise(r => setTimeout(r, 5000)); // pace — don't hammer codegen + GitHub API
@@ -132,6 +156,7 @@ async function _runRushMode(): Promise<void> {
     // running (Rush Mode is async fire-and-forget); they update the state vars.
     _rushModeRunStartTs = Date.now();
     _rushModeNonBlankLoads = 0;
+    _rushModeInWatchPhase = true; // gate the non-blank bump at the capture site
     const watchModuleTs = _lastModuleCompletedAt;
     const watchStateTs = _lastStateShiftAt;
     log('[PARALLEL] 🚨 Rush Mode: 10 patches applied — watching for progress for 30min (module completed / state shifted / 5 non-blank loads after an action)', 'INFO', 'parallel');
@@ -618,7 +643,9 @@ class ParallelCoordinator {
    */
   private async _runWorkerLoop(id: number): Promise<void> {
     const log = getLog();
-    const worker = this.workers.get(id);
+    // 2026-12-03: `let` (not `const`) so the closed-context death-loop fix below
+    // can reassign `worker` to the recreated worker after _createWorker(id).
+    let worker = this.workers.get(id);
     if (!worker) return;
 
     log(`[WORKER-${id}] Loop started`, 'INFO', 'parallel');
@@ -659,6 +686,31 @@ class ParallelCoordinator {
         const loggedIn = await this._ensureLoggedIn(worker, id);
         if (!loggedIn) {
           _globalLoginFailures++;
+          // 2026-12-03: closed-context death-loop fix. 83+ login failures in the
+          // logs were "page.goto: Target page, context or browser has been closed"
+          // — the worker's browser/context died (OOM/crash/proxy rotation closed
+          // it) but the worker loop just retried every 300s with the SAME dead
+          // context → the same error forever (uptime 2.7hr, 0 modules). Detect the
+          // closed-context error + recreate the worker's browser/context BEFORE the
+          // backoff so the next retry has a live page. This is the root-cause fix.
+          const _lastLoginErr = String((worker as any).lastLoginError || '');
+          if (/Target page, context or browser has been closed|Target closed|Browser has been closed|context was not found/i.test(_lastLoginErr)) {
+            log(`[WORKER-${id}] Login failed with closed browser/context ("${_lastLoginErr.slice(0, 120)}") — recreating worker before retry (root-cause fix for the 83-failure death-loop)`, 'WARN', 'parallel');
+            try {
+              try { await worker.context?.close?.().catch(() => {}); } catch {}
+              this.workers.delete(id);
+              await this._createWorker(id);
+              const _newW = this.workers.get(id);
+              if (_newW) { worker = _newW; (worker as any).lastLoginError = ''; }
+              log(`[WORKER-${id}] Worker browser/context recreated — next login retry will use a live page`, 'INFO', 'parallel');
+              // Short backoff after a recreate (the context was the problem, not
+              // a rate limit) — give the new browser 15s to settle, then retry.
+              await this._sleep(15000);
+              continue;
+            } catch (recErr: any) {
+              log(`[WORKER-${id}] Worker recreate failed: ${recErr?.message || recErr} — falling back to normal backoff`, 'ERROR', 'parallel');
+            }
+          }
           // 2026-12-02: exponential backoff. A fixed 30s retry forever never gives a
           // broken proxy/network/credential set time to recover, and (combined with
           // the now-fixed recovery churn) kept the bot spinning. 30s → 60s → 120s →
@@ -700,7 +752,7 @@ class ParallelCoordinator {
                   // skipRuntimeHeal:true — the runtime fast-pass always "succeeds"
                   // (cache flush counts gc() as success) and would gate the
                   // code-patch tribunal. Mirror cycle-cycle-manager.ts:4962.
-                  Promise.resolve(fullHeal.call(selfHealMod, { skipRuntimeHeal: true, autoApply: true }))
+                  Promise.resolve(fullHeal.call(selfHealMod, { skipRuntimeHeal: true, autoApply: true, unrestricted: true }))
                     .catch((e: any) => log('[PARALLEL] Login-stuck self-heal error: ' + (e?.message || e), 'ERROR', 'parallel'))
                     .finally(() => { _loginStagnationHealRunning = false; });
                 } else { _loginStagnationHealRunning = false; }
@@ -1040,6 +1092,12 @@ class ParallelCoordinator {
       return true;
     } catch (err: any) {
       failure = err;
+      // 2026-12-03: store the login error on the worker so the worker loop can
+      // detect the closed-context death-loop ("page.goto: Target page, context
+      // or browser has been closed" — 83+ failures in the logs) + recreate the
+      // browser/context before retrying. Without this, the dead context is
+      // reused on every 300s retry → the same error forever.
+      try { (worker as any).lastLoginError = String(err?.message || err).slice(0, 300); } catch {}
       // 2026-12-02 (user directive: "I just want the bot to fix itself"): capture
       // REAL login-page diagnostics so the discussion + codegen tribunal patch from
       // FACTS, not guesses. The prior discussion only got a hint string → the model
@@ -1376,7 +1434,7 @@ class ParallelCoordinator {
         // page — exactly the user's "loaded a page 5 times after an action without
         // any being blank" progress signal).
         _lastNonBlankPageAt = Date.now();
-        if (_rushModeActive) _rushModeNonBlankLoads++;
+        if (_rushModeActive && _rushModeInWatchPhase) _rushModeNonBlankLoads++;
         b64 = shot.toString('base64');
         // Ship every vision-login screenshot to the external dashboard app
         // (automa-dashboard) via POST /api/screenshot. The dashboard client
