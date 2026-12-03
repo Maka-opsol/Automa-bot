@@ -169,16 +169,18 @@ const DEFAULTS: Record<string, ProviderDefault> = {
       'deepseek/deepseek-r1-distill-llama-70b:free',
     ],
   },
-  // Ollama: the last-hope local fallback. Runs on localhost:11434 — no API
-  // key required (envKeys is empty; the factory gates on a reachability
-  // probe instead). OpenAI-compatible /v1/chat/completions endpoint. The
-  // default model MUST be vision-capable (the tribunal sends a screenshot
-  // with every call). Override with OLLAMA_MODEL env var. The user must
-  // `ollama pull qwen2.5vl:7b` (or their chosen model) before use.
+  // Ollama: the trusted primary local provider. Runs on 127.0.0.1:11434 — no API
+  // key required (envKeys is empty; the factory auto-starts `ollama serve` +
+  // pulls the model if missing, then gates on a reachability probe).
+  // OpenAI-compatible /v1/chat/completions endpoint. The default model MUST be
+  // vision-capable (the tribunal sends a screenshot with every call). Override
+  // with OLLAMA_MODEL env var. The factory auto-pulls the model on first use.
+  // 2026-12-03: 127.0.0.1 (not localhost) — Node undici resolves localhost to
+  // ::1 (IPv6) first; Ollama binds 127.0.0.1 (IPv4) → "fetch failed".
   'Ollama': {
-    endpoint: 'http://localhost:11434/v1/chat/completions',
+    endpoint: 'http://127.0.0.1:11434/v1/chat/completions',
     model: 'qwen2.5vl:7b',
-    envKeys: [],  // no key required for local; factory gates on reachability
+    envKeys: [],  // no key required for local; factory auto-starts + probes
     visionCapable: true,
     fallbackModels: ['llama3.2-vision:11b', 'minicpm-v:8b'],
   },
