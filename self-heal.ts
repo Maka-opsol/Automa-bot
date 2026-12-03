@@ -1569,7 +1569,7 @@ async function performSelfHeal(options?: SelfHealOptions) {
         finalInvestigation,
         errorLogs + (patchContext ? '\n\n' + patchContext : ''),
         tribunalSignal,
-        { allowNonCodegenFallback: true, feedbackInfo },
+        { allowNonCodegenFallback: true, feedbackInfo, unrestricted: !!options?.unrestricted },
       );
     } catch (err: any) {
       if (err.name === 'TimeoutError' || err.name === 'AbortError') {
