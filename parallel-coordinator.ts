@@ -1254,8 +1254,18 @@ class ParallelCoordinator {
   private async _visionLogin(worker: WorkerState, id: number, providers: any): Promise<boolean> {
     const log = getLog();
     const cfg = getCONFIG();
-    const email: string = (typeof cfg.getMicrosoftEmail === 'function' ? cfg.getMicrosoftEmail() : '') || cfg.MICROSOFT_EMAIL || '';
-    const password: string = (typeof cfg.getMicrosoftPassword === 'function' ? cfg.getMicrosoftPassword() : '') || cfg.MICROSOFT_PASSWORD || '';
+    // 2026-12-03: getMicrosoftEmail()/getMicrosoftPassword() THROW when the env
+    // var is empty (config.ts throws on empty/invalid creds). The throw happens
+    // INSIDE the ternary's true-branch, so the `|| cfg.MICROSOFT_EMAIL || ''`
+    // fallback never executes → the throw propagates out of _visionLogin →
+    // _ensureLoggedIn → the worker loop's outer handler counts it as a login
+    // failure → backoff + retry forever (the 4.6h logging_in death-loop). Wrap
+    // the getters in try/catch so an empty/invalid credential degrades to ''
+    // (the vision login then skips typing + logs a clear WARN).
+    let email = '';
+    let password = '';
+    try { email = (typeof cfg.getMicrosoftEmail === 'function' ? cfg.getMicrosoftEmail() : '') || cfg.MICROSOFT_EMAIL || ''; } catch (e: any) { log(`[WORKER-${id}] Vision login: MICROSOFT_EMAIL unavailable (${e?.message || e}) — credential typing will be skipped`, 'WARN', 'parallel'); }
+    try { password = (typeof cfg.getMicrosoftPassword === 'function' ? cfg.getMicrosoftPassword() : '') || cfg.MICROSOFT_PASSWORD || ''; } catch (e: any) { log(`[WORKER-${id}] Vision login: MICROSOFT_PASSWORD unavailable (${e?.message || e}) — credential typing will be skipped`, 'WARN', 'parallel'); }
     const maxSteps = 16; // 2026-11-29: was 8 — bumped to fit the sign-in-stuck context-relaunch recovery below (2 relaunches × ~3 steps each).
     // Track repeated sign-in clicks: if the page does not advance after the click,
     // escalate to a DOM text-selector click, then — if still stuck — relaunch the
@@ -1678,8 +1688,8 @@ class ParallelCoordinator {
             signInAttempts = 0; // advanced past the sign-in step
             await this._visionClick(worker, id, ef, 'email field');
             await _jitter(250, 0.4);
-            await worker.page.keyboard.type(email).catch(() => {});
-            await worker.page.keyboard.press('Enter').catch(() => {});
+            await worker.page.keyboard.type(email).catch((e: any) => log(`[WORKER-${id}] Vision login: email keyboard.type failed: ${e?.message || e}`, 'WARN', 'parallel'));
+            await worker.page.keyboard.press('Enter').catch((e: any) => log(`[WORKER-${id}] Vision login: email Enter failed: ${e?.message || e}`, 'WARN', 'parallel'));
             log(`[WORKER-${id}] Vision login: typed email + pressed Enter`, 'INFO', 'parallel');
             await this._sleep(5000);
             continue;
@@ -1695,8 +1705,8 @@ class ParallelCoordinator {
             signInAttempts = 0; // advanced past the sign-in step
             await this._visionClick(worker, id, pf, 'password field');
             await _jitter(250, 0.4);
-            await worker.page.keyboard.type(password).catch(() => {});
-            await worker.page.keyboard.press('Enter').catch(() => {});
+            await worker.page.keyboard.type(password).catch((e: any) => log(`[WORKER-${id}] Vision login: password keyboard.type failed: ${e?.message || e}`, 'WARN', 'parallel'));
+            await worker.page.keyboard.press('Enter').catch((e: any) => log(`[WORKER-${id}] Vision login: password Enter failed: ${e?.message || e}`, 'WARN', 'parallel'));
             log(`[WORKER-${id}] Vision login: typed password + pressed Enter`, 'INFO', 'parallel');
             await this._sleep(7000);
             continue;
@@ -2469,15 +2479,26 @@ class ParallelCoordinator {
           // (Promise<boolean>); awaiting it (vs the old signal-presence truthy
           // short-circuit) is the fix. Without this, the bot declared "rendered"
           // while the canvas was blank for 1740s+ of uptime.
+          // 2026-12-03: a LOGIN FORM (hasPassword/hasEmail) is a plain HTML form
+          // that paints immediately — it is NOT a Flutter canvas. The _isPageBlank
+          // pixel-variance gate (maxStd<3) below is for the Flutter app + can flag a
+          // real MS login page as "blank" if the 12-pixel sample lands on uniform-
+          // color regions (the login form's white background). That defeated the
+          // login-form short-circuit → _waitForFlutterRender polled 120s → returned
+          // false → _visionLogin never ran → workers stuck in logging_in forever
+          // (the 4.6h death-loop: Uptime 16680s→17100s, 0 modules completed). When
+          // the signal is a login form, SKIP the paint check + return true — the
+          // vision steps will screenshot the page + find the email/password fields.
+          const _isLoginForm = hasPassword || hasEmail;
           let _painted = true;
           try {
             const _guard = require('./cycle-auth-guard');
-            if (_guard && typeof _guard._isPageBlank === 'function') {
+            if (_guard && typeof _guard._isPageBlank === 'function' && !_isLoginForm) {
               _painted = !await _guard._isPageBlank(page);
             }
           } catch { /* blank check optional — assume painted (fallback to old behavior) */ }
           if (_painted) {
-            log(`[WORKER-${workerId}] Render signal detected (${sig}) + paint VERIFIED (not blank) after ${Math.round((Date.now() - startTime) / 1000)}s`, 'INFO', 'parallel');
+            log(`[WORKER-${workerId}] Render signal detected (${sig})${_isLoginForm ? ' [login form — paint check skipped]' : ' + paint VERIFIED (not blank)'} after ${Math.round((Date.now() - startTime) / 1000)}s`, 'INFO', 'parallel');
             return true;
           }
           log(`[WORKER-${workerId}] Render signal (${sig}) present but canvas still BLANK — Flutter bootstrapped, awaiting paint (keep polling)`, 'DEBUG', 'parallel');
