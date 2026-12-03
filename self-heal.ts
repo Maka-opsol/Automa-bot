@@ -1911,7 +1911,15 @@ async function performSelfHeal(options?: SelfHealOptions) {
     // This is the ONLY path that justifies full power. The bot will
     // stay in full power briefly for verification, then finalizeSelfHealSession()
     // returns it to memory_protection.
-    memoryMode.promoteAfterSelfHealFix?.(safeFixes.map((f: any) => f.file));
+    // 2026-12-03: guard the promote with isSelfHealSessionActive(). The session is
+    // only started at self-heal.ts:1430 when memoryMode.isMemoryProtection() is
+    // true; if the bot ISN'T in memory protection (e.g. already in full power /
+    // normal mode), no session is started → promoteAfterSelfHealFix logged "called
+    // but no active session — ignoring" on every heal. Skip the call entirely when
+    // there's no active session (the promote is a no-op in that case anyway).
+    if (memoryMode.isSelfHealSessionActive?.()) {
+      memoryMode.promoteAfterSelfHealFix?.(safeFixes.map((f: any) => f.file));
+    }
     log('Fix promoted — self-heal session will finalize after verification.', 'INFO', 'self-heal');
     break;
   }
@@ -2224,6 +2232,71 @@ async function runtimeHealCacheFlush(): Promise<RuntimeHealResult> {
 }
 
 /**
+ * 2026-12-03: proxy + browser-context reset avenue. The prior runtime heal had
+ * db/config/selector/quarantine/provider/auth/cache avenues — NONE touched the
+ * proxy or browser. The live logs (09:20–10:04) showed a blank-page death-loop
+ * (streak → 21) where the Flutter bundle never mounted through ANY proxy, the
+ * Ollama discussion correctly diagnosed "rotate proxy + reload" (conf 0.9–0.95),
+ * but the bot never ACTED on it — runtime heal couldn't, + rush mode's codegen
+ * was dead (all cloud providers exhausted: VoidAI 402, Groq 429, z.ai 429,
+ * Ollama 0 fixes in 7.7min). This avenue is the non-AI self-heal path: it
+ * rotates to a fresh proxy IP + clears the per-proxy runtime-failure blacklist
+ * (so a proxy that was blacklisted for a transient net::ERR_ABORTED gets a
+ * fresh chance), AND if force-direct was previously set (`__proxyDisabled=true`,
+ * from the blank-page >=3 escalation) but direct ALSO failed (the streak kept
+ * climbing), it RE-ENABLES the proxy pool — direct isn't working, so try the
+ * proxies again with a fresh rotation. This is the action the bot should have
+ * been taking all along; it needs no codegen, no cloud credits, no AI. Runs on
+ * every runtime heal + every rush-mode round that produced 0 code patches.
+ */
+async function runtimeHealProxyBrowser(): Promise<RuntimeHealResult> {
+  try {
+    let rotated = false;
+    let reenabled = false;
+    let cleared = false;
+    let detail = '';
+    try {
+      const ipRot = require('./network-ip-rotator');
+      // If force-direct was set but the bot is STILL failing (blank pages /
+      // login-stuck), direct isn't the answer either — re-enable the proxy pool
+      // so a fresh rotation gets a real proxy. The bypass was a hypothesis; if
+      // it didn't cure the loop, retract it + try proxies again.
+      if ((globalThis as any).__proxyDisabled === true) {
+        (globalThis as any).__proxyDisabled = false;
+        reenabled = true;
+        detail += 'proxy pool re-enabled (force-direct did not cure the loop); ';
+      }
+      // Clear the per-proxy runtime-failure blacklist — a proxy blacklisted for
+      // a transient net::ERR_ABORTED (the Flutter bundle abort) gets a fresh chance.
+      if (typeof ipRot.clearProxyBlacklist === 'function') {
+        try { ipRot.clearProxyBlacklist(); cleared = true; detail += 'blacklist cleared; '; } catch {}
+      }
+      // Rotate to a fresh proxy IP (the diagnosed fix). bypassProxy() stays
+      // respected inside rotateProxy when __proxyDisabled is true, but we just
+      // re-enabled it above, so this now yields a real rotation.
+      if (typeof ipRot.rotateProxy === 'function') {
+        const next = ipRot.rotateProxy();
+        if (next) { rotated = true; detail += `rotated to ${next}; `; }
+        else { detail += 'rotate returned null (no live proxies — will retry on next ensureValidProxy); '; }
+      }
+      // Unblock any IPs marked blocked (transient 403s during the death-loop).
+      if (typeof ipRot.unblockIp === 'function') {
+        try { ipRot.unblockIp?.(ipRot.getCurrentProxy?.()); } catch {}
+      }
+    } catch (ipErr: any) {
+      // ip-rotator optional — don't fail the whole avenue
+      detail += `ip-rotator unavailable: ${ipErr?.message || ipErr}; `;
+    }
+    if (rotated || reenabled || cleared) {
+      return { healed: true, avenue: 'proxy_browser_reset', detail: detail.trim() };
+    }
+    return { healed: false, avenue: 'proxy_browser_reset', detail: detail.trim() || 'no rotation/re-enable happened' };
+  } catch (e: any) {
+    return { healed: false, avenue: 'proxy_browser_reset', detail: e.message };
+  }
+}
+
+/**
  * Run all runtime healing avenues in parallel.
  * Returns the first successful result, or null if all failed.
  * These are much faster than code-patch healing (seconds vs minutes)
@@ -2238,6 +2311,7 @@ async function performRuntimeHeal(): Promise<{ healed: boolean; results: Runtime
     runtimeHealProviders,
     runtimeHealAuth,
     runtimeHealCacheFlush,
+    runtimeHealProxyBrowser, // 2026-12-03: the diagnosed blank-page fix (rotate proxy + re-enable if force-direct failed + clear blacklist)
   ];
 
   log(`Running ${avenues.length} runtime healing avenues in parallel...`, 'INFO', 'self-heal');
