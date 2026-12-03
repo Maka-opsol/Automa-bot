@@ -312,6 +312,19 @@ function _isPermanentModelError(err: any): { permanent: boolean; reason: string 
   if (errMsg.includes('model_not_found') || errMsg.includes('does not exist') || errMsg.includes('decommissioned')) {
     return { permanent: true, reason: 'Model not found/decommissioned' };
   }
+  // 2026-12-03: invalid_model / plan-access-denied. VoidAI/claude-haiku-4-5-20251001
+  // returned HTTP 400 "code=invalid_model: Your plan does not have access to model
+  // 'claude-haiku-4-5-20251001'" on EVERY consult, but _isPermanentModelError didn't
+  // catch it → the model was never marked exhausted → the tribunal re-consulted it
+  // (CODEGEN TRIBUNAL + TRIBUNAL RAW) every self-heal round, failing identically
+  // each time + pushing the bot to fall back to Agnes. Treat invalid_model + the
+  // "plan does not have access" / "upgrade your plan" messages as PERMANENT so the
+  // model is marked exhausted after the first failure + skipped for the session.
+  if (errMsg.includes('invalid_model') || errMsg.includes('does not have access') ||
+      errMsg.includes('plan does not have access') || errMsg.includes('upgrade your plan') ||
+      errMsg.includes('not available on your plan')) {
+    return { permanent: true, reason: 'invalid_model / plan does not have access' };
+  }
   return { permanent: false, reason: '' };
 }
 
@@ -677,15 +690,27 @@ async function _fallbackToGeneralProviders(prompt: string, signal: any, unrestri
     const ollama = providers.find((p: any) => p.name === 'Ollama');
     if (ollama) capped.push(ollama);
   }
-  // 2026-12-02: probe-and-warn if Ollama (the guaranteed always-free local
-  // last-resort) is absent. When every cloud provider is exhausted (402 credits,
-  // 429 rate-limits, daily limits — exactly the log's failure mode) Ollama is
-  // the only model that can still serve self-heal. If it isn't running, the
-  // factory returned null + it was silently omitted, so self-heal returns "No
-  // valid fixes" with no indication WHY the last-resort was missing. Surface it
-  // so the operator knows to start Ollama rather than chase dead cloud keys.
+  // 2026-12-02: probe-and-warn if Ollama (the trusted primary local provider)
+  // is absent. 2026-12-03: the factory now AUTO-STARTS `ollama serve` + auto-pulls
+  // the model before returning null, so if Ollama is STILL absent here, the
+  // binary isn't installed / on PATH (not just "not running"). Surface it so the
+  // operator installs Ollama rather than chasing dead cloud keys. User directive:
+  // "Ollama is our first and last resort... we never stop using it. Never."
   if (!capped.some((p: any) => p.name === 'Ollama')) {
-    log('Fallback: Ollama (the guaranteed last-resort) is NOT running on localhost:11434 — every cloud provider is exhausted, so self-heal will return "No valid fixes" until Ollama is started (`ollama serve` + `ollama pull qwen2.5vl:7b`).', 'WARN', 'codegen');
+    // One last attempt — the factory's auto-start may have just kicked off + the
+    // 30s probe cache hasn't expired yet. Force a re-probe + re-spawn if needed.
+    try {
+      const { ensureOllamaRunning } = require('./providers-ollama');
+      if (ensureOllamaRunning && ensureOllamaRunning()) {
+        // Ollama came up — re-fetch the factory result so the tribunal can use it.
+        const { OllamaProvider } = require('./providers-ollama');
+        const fn = OllamaProvider();
+        if (fn) { capped.push({ name: 'Ollama', fn }); }
+      }
+    } catch { /* providers-ollama unavailable */ }
+  }
+  if (!capped.some((p: any) => p.name === 'Ollama')) {
+    log('Fallback: Ollama (the trusted primary local provider) could not be auto-started — `ollama serve` was spawned by the factory but did not come up within 5s. Is the ollama binary installed + on PATH? Install Ollama (`ollama serve` + `ollama pull qwen2.5vl:7b`) to restore the trusted provider; cloud providers are untrusted fallbacks.', 'WARN', 'codegen');
   }
 
   log(`Fallback: trying ${capped.length} general provider(s): ${capped.map((p: any) => p.name).join(', ')}`, 'INFO', 'codegen');
