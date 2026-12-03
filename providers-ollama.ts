@@ -1,9 +1,10 @@
 'use strict';
 
-// ─── Ollama Provider (the last-hope local fallback) ─────────────────────────
+// ─── Ollama Provider (the trusted primary local provider) ───────────────────
 //
-// Ollama runs locally on http://localhost:11434 — no API key, no cloud
-// dependency. This makes it the bot's ultimate fallback when every cloud
+// Ollama runs locally on http://127.0.0.1:11434 — no API key, no cloud
+// dependency. This makes it the bot's trusted primary provider (the user's
+// directive: "Ollama is our first and last resort... we never stop using it.
 // provider is down (OpenRouter, Groq, z.ai, etc.). Per the design principle:
 // "worst case scenario, just rely on the bot's internal systems and what it
 // can control." Ollama IS an internal system — it runs on the same host.
@@ -18,7 +19,7 @@
 //   No special handling, no reduced context — first-class treatment.
 //
 // OpenAI-compatible endpoint:
-//   Ollama exposes http://localhost:11434/v1/chat/completions (OpenAI format).
+//   Ollama exposes http://127.0.0.1:11434/v1/chat/completions (OpenAI format).
 //   callChatCompletionWithRollback already handles this format, including the
 //   multipart image_url content for vision. Ollama accepts any bearer token
 //   (or none) — we pass a dummy 'ollama' to satisfy the Authorization header.
@@ -52,7 +53,13 @@
 const { extractJSON, validateActionResponse, callChatCompletionWithRollback, getProviderConfig, retryWithBackoff } = require('./providers-base');
 
 // ─── Reachability probe (cached, synchronous via curl) ─────────────────────
-const OLLAMA_BASE_URL = process.env.OLLAMA_BASE_URL || 'http://localhost:11434';
+// 2026-12-03: default to 127.0.0.1 (IPv4) instead of localhost. Node's undici
+// fetch resolves `localhost` to ::1 (IPv6) first; Ollama's `ollama serve` binds
+// 127.0.0.1 (IPv4) by default. The IPv6-first fetch → ECONNREFUSED → "fetch
+// failed" even when Ollama IS running (the curl probe, which tries IPv4 first,
+// would pass). 127.0.0.1 forces IPv4 + matches Ollama's bind. The OLLAMA_BASE_URL
+// env override is still respected.
+const OLLAMA_BASE_URL = process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434';
 const OLLAMA_HEALTH_URL = OLLAMA_BASE_URL + '/api/tags'; // native list-models endpoint
 const PROBE_CACHE_TTL_MS = 30 * 1000; // 30 seconds
 
@@ -121,11 +128,131 @@ function _getReachabilityState(): { reachable: boolean; probedAt: number | null;
   };
 }
 
+// ─── Auto-start + auto-pull (2026-12-03) ────────────────────────────────────
+//
+// User directive: "Ollama is our first and last resort as it is our local model
+// so we never stop using it. Never. If Ollama fails that means we fucked up. So
+// now we need to unfuck up and make Ollama work as it is the only provider we
+// can actually trust."
+//
+// The old factory just probed + returned null when Ollama wasn't reachable —
+// abandoning the trusted provider + falling back to untrusted cloud ones. Now
+// the factory calls ensureOllamaRunning() FIRST: if the probe fails, it spawns
+// `ollama serve` (detached, fire-and-forget) + waits briefly for it to come up;
+// if the vision model isn't pulled, it spawns `ollama pull <model>` in the
+// background. Only if the binary isn't installed / Ollama truly can't start does
+// the factory return null. Ollama is never abandoned for a transient failure.
+
+const _DEFAULT_OLLAMA_MODEL = 'qwen2.5vl:7b';
+let _ollamaServeSpawned = false;
+let _modelPullSpawned = false;
+
+function _logSafe(msg: string, level: string, mod: string): void {
+  try { require('./logger').log(msg, level, mod); } catch { /* logger unavailable in tests */ }
+}
+
+/** Synchronous sleep (blocks the event loop). Used only for the brief auto-start wait. */
+function _syncSleepMs(ms: number): void {
+  try {
+    // Atomics.wait on the main thread is allowed in Node.js (not blocked like in browsers).
+    const buf = new Int32Array(new SharedArrayBuffer(4));
+    Atomics.wait(buf, 0, 0, ms);
+  } catch {
+    try { require('child_process').execSync(`sleep ${Math.max(1, Math.round(ms / 1000))}`); } catch { /* give up */ }
+  }
+}
+
+/** List installed Ollama models via /api/tags (sync curl). Empty array if unavailable. */
+function _listOllamaModels(): string[] {
+  try {
+    const { execSync } = require('child_process');
+    const out = execSync(
+      `curl -s --connect-timeout 2 --max-time 4 "${OLLAMA_HEALTH_URL}"`,
+      { encoding: 'utf8', timeout: 6000, stdio: ['pipe', 'pipe', 'pipe'] }
+    ).trim();
+    const parsed = JSON.parse(out);
+    return (parsed.models || []).map((m: any) => m.name || m.model || '').filter(Boolean);
+  } catch { return []; }
+}
+
+/**
+ * Ensure Ollama is running + the vision model is available. Sync (blocks up to
+ * ~5s when Ollama isn't already running — rare after the first start). Called
+ * from the synchronous OllamaProvider() factory so the registry path auto-starts
+ * Ollama instead of skipping it. Exported so the vision pipeline / codegen
+ * tribunal can call it when they detect Ollama failing.
+ *
+ * Returns true if Ollama is reachable (the model may still be pulling in the
+ * background — the chat call will 404 until it's done, but Ollama IS up).
+ */
+function ensureOllamaRunning(): boolean {
+  // Fast path: already reachable (probe is cached 30s, so this is instant after
+  // the first success). Still check the model is available (cheap once Ollama is up).
+  if (_probeReachability()) {
+    const model = process.env.OLLAMA_MODEL || _DEFAULT_OLLAMA_MODEL;
+    const models = _listOllamaModels();
+    if (models.length > 0 && !models.some((m: string) => m === model || m.startsWith(model + ':'))) {
+      if (!_modelPullSpawned) {
+        _modelPullSpawned = true;
+        try {
+          const { spawn } = require('child_process');
+          const child = spawn('ollama', ['pull', model], { stdio: 'ignore', detached: true, windowsHide: true });
+          child.unref();
+          _logSafe(`Ollama model '${model}' not found — spawned 'ollama pull ${model}' in the background (first pull downloads GBs, may take minutes). Subsequent calls will find the model ready.`, 'WARN', 'ollama');
+        } catch (e: any) {
+          _modelPullSpawned = false;
+          _logSafe(`Could not spawn 'ollama pull ${model}' (${e?.message || e}). Pull it manually.`, 'ERROR', 'ollama');
+        }
+      }
+    }
+    return true;
+  }
+
+  // Not reachable — try to start `ollama serve` (detached, fire-and-forget).
+  if (!_ollamaServeSpawned) {
+    _ollamaServeSpawned = true;
+    try {
+      const { spawn } = require('child_process');
+      const child = spawn('ollama', ['serve'], { stdio: 'ignore', detached: true, windowsHide: true });
+      child.unref();
+      _logSafe('Ollama not reachable — spawned `ollama serve` (detached). Waiting up to 5s for it to come up...', 'WARN', 'ollama');
+    } catch (e: any) {
+      _ollamaServeSpawned = false;
+      _logSafe(`Could not spawn 'ollama serve' (${e?.message || e}). Is the ollama binary installed + on PATH? This is the trusted primary provider — install Ollama to restore it.`, 'ERROR', 'ollama');
+      return false;
+    }
+  } else {
+    // Already spawned in a prior call but still not reachable — don't block again;
+    // let the 30s probe cache re-check on the next cycle.
+    return false;
+  }
+
+  // Short sync wait (poll up to 5s, 500ms intervals) for Ollama to come up.
+  // `ollama serve` typically listens within 1-2s on a system where it's installed.
+  _probeCache = null;
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    _syncSleepMs(500);
+    _probeCache = null;
+    if (_probeReachability()) {
+      _logSafe('Ollama came up after auto-start.', 'INFO', 'ollama');
+      _ollamaServeSpawned = false; // reset so a future restart (if Ollama dies) can fire again
+      return ensureOllamaRunning(); // recurse once to handle the model check
+    }
+  }
+  _logSafe('Ollama did not come up within 5s after `ollama serve`. Will retry on the next probe cycle (cache TTL 30s).', 'WARN', 'ollama');
+  return false;
+}
+
 // ─── Provider factory ──────────────────────────────────────────────────────
 
 function OllamaProvider() {
-  // Gate on reachability — if Ollama isn't running, return null so the
-  // registry skips this provider cleanly (no wasted cycles hitting localhost).
+  // 2026-12-03: Ollama is the trusted primary local provider — "we never stop
+  // using it. Never." If the probe fails, DON'T just return null (the old
+  // behavior abandoned Ollama + fell back to untrusted cloud providers). Instead
+  // auto-start `ollama serve` + wait briefly for it to come up. Only return null
+  // if the binary isn't installed / Ollama truly can't start.
+  ensureOllamaRunning();
   if (!_probeReachability()) {
     return null;
   }
@@ -151,7 +278,7 @@ function OllamaProvider() {
         { signal, maxTokens: options.maxTokens, temperature: options.temperature ?? 0.1, timeoutMs: 0, responseFormat: { type: 'json_object' } }
       ),
       { providerName: 'Ollama', signal, maxRetries: options.maxRetries ?? 8, baseDelay: 2000 }
-      // ^ maxRetries 8 (was 2) — Ollama is LOCAL (localhost:11434), free, and the
+      // ^ maxRetries 8 (was 2) — Ollama is LOCAL (127.0.0.1:11434), free, and the
       // bot's primary vision/code-review provider. Giving up after 2 retries
       // (the old default) meant a transient local hiccup → "Retry exhausted for
       // Ollama" → the vision tribunal + codegen fallback lost their most
@@ -193,5 +320,6 @@ module.exports = {
   _probeReachability,
   _refreshReachability,
   _getReachabilityState,
+  ensureOllamaRunning,
   OLLAMA_BASE_URL,
 };
