@@ -713,6 +713,27 @@ async function _fallbackToGeneralProviders(prompt: string, signal: any, unrestri
     log('Fallback: Ollama (the trusted primary local provider) could not be auto-started — `ollama serve` was spawned by the factory but did not come up within 5s. Is the ollama binary installed + on PATH? Install Ollama (`ollama serve` + `ollama pull qwen2.5vl:7b`) to restore the trusted provider; cloud providers are untrusted fallbacks.', 'WARN', 'codegen');
   }
 
+  // 2026-12-03: Ollama CODEGEN model override. The Ollama provider's default
+  // model is qwen2.5vl:7b — a VISION model, terrible at structured JSON code
+  // generation (the live logs: Ollama 461754ms / 7.7min, 2818 chars, 0 valid
+  // fixes — the VL model returned prose, not the {file,change,patch} JSON the
+  // validator requires). For the CODEGEN path, use a CODE model:
+  // OLLAMA_CODEGEN_MODEL (default qwen2.5-coder:7b). Wrap the Ollama fn so every
+  // call passes options.model = the code model; providers-ollama.ts respects
+  // options.model + auto-pulls it if missing (falling back to the VL model for
+  // that one call while the pull completes in the background). The vision
+  // pipeline is unaffected (it doesn't go through this fallback path).
+  const _ollamaCodeModel = process.env.OLLAMA_CODEGEN_MODEL || 'qwen2.5-coder:7b';
+  for (const p of capped) {
+    if (p.name === 'Ollama' && typeof p.fn === 'function') {
+      const _origFn = p.fn;
+      p.fn = async (base64Image: any, prompt: any, signal: any, options: any = {}) => {
+        return _origFn(base64Image, prompt, signal, { ...options, model: options.model || _ollamaCodeModel });
+      };
+      log(`Fallback: Ollama wrapped to use CODEGEN model '${_ollamaCodeModel}' (not the VL default qwen2.5vl:7b) — a code model produces parseable {file,change,patch} JSON instead of prose`, 'INFO', 'codegen');
+    }
+  }
+
   log(`Fallback: trying ${capped.length} general provider(s): ${capped.map((p: any) => p.name).join(', ')}`, 'INFO', 'codegen');
 
   const collected: Array<{ provider: string; fixes: any[]; error?: string }> = [];
