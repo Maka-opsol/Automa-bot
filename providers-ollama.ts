@@ -146,6 +146,9 @@ function _getReachabilityState(): { reachable: boolean; probedAt: number | null;
 const _DEFAULT_OLLAMA_MODEL = 'qwen2.5vl:7b';
 let _ollamaServeSpawned = false;
 let _modelPullSpawned = false;
+// 2026-12-03: per-codegen-model pull tracker (so `ollama pull qwen2.5-coder:7b`
+// fires once per model, not once per call). Keyed by model name.
+const _modelPullSpawnedFor: Record<string, boolean> = {};
 
 function _logSafe(msg: string, level: string, mod: string): void {
   try { require('./logger').log(msg, level, mod); } catch { /* logger unavailable in tests */ }
@@ -263,7 +266,42 @@ function OllamaProvider() {
 
   return async (base64Image: any, prompt: any, signal: any, options: any = {}) => {
     const config = getProviderConfig('Ollama');
-    const model = process.env.OLLAMA_MODEL || config.model;
+    // 2026-12-03: allow the caller to override the model via options.model. The
+    // vision pipeline uses the default OLLAMA_MODEL (qwen2.5vl:7b — vision-capable),
+    // but the CODEGEN tribunal MUST use a CODE model (qwen2.5-coder:7b) — a VL
+    // model is trained on image+text, not structured JSON code generation, so it
+    // returns prose that fails validateFixArray → "0 valid fixes" (the live logs:
+    // Ollama 461754ms, 2818 chars, 0 fixes). The tribunal passes options.model =
+    // OLLAMA_CODEGEN_MODEL || 'qwen2.5-coder:7b'. If the overridden model isn't
+    // pulled yet, spawn `ollama pull` in the background (same auto-pull as the
+    // default model) + fall back to the default for THIS call (the pull completes
+    // in the background; subsequent calls find it ready).
+    let model = process.env.OLLAMA_MODEL || config.model;
+    if (options && typeof options.model === 'string' && options.model) {
+      const _codeModel = options.model;
+      try {
+        const _models = _listOllamaModels();
+        if (_models.length > 0 && _models.some((m: string) => m === _codeModel || m.startsWith(_codeModel + ':'))) {
+          model = _codeModel; // code model is present — use it
+        } else {
+          // Not pulled yet — spawn the pull (background) + fall back to the default
+          // model for THIS call (don't block). Subsequent calls will find it ready.
+          if (!_modelPullSpawnedFor[_codeModel]) {
+            _modelPullSpawnedFor[_codeModel] = true;
+            try {
+              const { spawn } = require('child_process');
+              const child = spawn('ollama', ['pull', _codeModel], { stdio: 'ignore', detached: true, windowsHide: true });
+              child.unref();
+              _logSafe(`Ollama codegen model '${_codeModel}' not found — spawned 'ollama pull ${_codeModel}' in the background (first pull downloads GBs, may take minutes). Falling back to '${model}' for this call; subsequent codegen calls will use '${_codeModel}' once the pull completes.`, 'WARN', 'ollama');
+            } catch (e: any) {
+              _logSafe(`Could not spawn 'ollama pull ${_codeModel}' (${e?.message || e}). Set OLLAMA_CODEGEN_MODEL to a pulled model, or pull it manually.`, 'ERROR', 'ollama');
+            }
+          }
+          // Fall back to the default model for this call (better a VL model than
+          // a 404; the pull is in flight).
+        }
+      } catch { /* _listOllamaModels unavailable — use the default */ }
+    }
 
     // Pass the SAME prompt that every cloud provider receives — the tribunal
     // has already flattened system prompt + URL + UI map + math context into
