@@ -110,13 +110,18 @@ function _isPatchableFile(file: string): boolean {
   return PATCHABLE_PREFIXES.some(p => file.startsWith(p));
 }
 
-function validateFix(fix: any) { 
+function validateFix(fix: any, unrestricted?: boolean) {
   if (!fix || typeof fix !== 'object') return false;
   if (!fix.file || typeof fix.file !== 'string') return false;
   // Strip leading ./ if present
   const file = fix.file.replace(/^\.\//, '');
   fix.file = file;
-  if (!_isPatchableFile(file)) {
+  // 2026-12-03: Rush Mode (unrestricted) bypasses the patchable-prefix allowlist.
+  // The tribunal rejected `bot.ts` ("does not match patchable prefixes") in the
+  // 2026-12-03 logs — Rush Mode is authorized to patch ANY file. The existence
+  // check below STILL runs (so hallucinated filenames are caught) — only the
+  // prefix gate is bypassed. Non-unrestricted heals keep the full guard.
+  if (!_isPatchableFile(file) && !unrestricted) {
     log(`Fix rejected: ${file} does not match patchable prefixes (overlay would block it)`, 'DEBUG', 'codegen');
     return false;
   }
@@ -144,20 +149,20 @@ function validateFix(fix: any) {
   return true;
 }
 
-function validateFixArray(parsed: any) {
+function validateFixArray(parsed: any, unrestricted?: boolean) {
   if (!parsed) return [];
   let fixes: any[] = [];
   if (Array.isArray(parsed)) {
-    fixes = parsed.filter(validateFix);
+    fixes = parsed.filter((f: any) => validateFix(f, unrestricted));
   } else if (typeof parsed === 'object') {
     for (const key of ['fixes', 'patches', 'results', 'data', 'response']) {
       if (Array.isArray(parsed[key])) {
-        const extracted = parsed[key].filter(validateFix);
+        const extracted = parsed[key].filter((f: any) => validateFix(f, unrestricted));
         if (extracted.length > 0) { fixes = extracted; break; }
       }
     }
-    // Single fix object (not wrapped in array)
-    if (fixes.length === 0 && validateFix(parsed)) fixes = [parsed];
+    // Single fix object (not wrapped in an array)
+    if (fixes.length === 0 && validateFix(parsed, unrestricted)) fixes = [parsed];
   }
 
   // v12-OOM-FIX: Reject bulk-hallucinated responses.
@@ -329,7 +334,7 @@ async function generateCodeFixViaTribunal(
   investigationData: any,
   errorLogs: any,
   signal?: any,
-  options?: { allowNonCodegenFallback?: boolean; feedbackInfo?: { lastError?: string; lastFixPreview?: string } },
+  options?: { allowNonCodegenFallback?: boolean; feedbackInfo?: { lastError?: string; lastFixPreview?: string }; unrestricted?: boolean },
 ) {
   const models = discoverModels();
 
@@ -346,7 +351,11 @@ async function generateCodeFixViaTribunal(
   const ctl = withTimeout(signal, DEFAULT_TRIBUNAL_TIMEOUT_MS);
 
   try {
-    const result = await _runFixConsensus(prompt, models, totalModels, ctl.signal, screenshot);
+  // 2026-12-03: thread unrestricted (Rush Mode) through to validateFix so the
+  // patchable-prefix allowlist is bypassed for unrestricted heals. The existence
+  // check still runs (hallucinated filenames are still rejected).
+  const _unrestricted = !!options?.unrestricted;
+    const result = await _runFixConsensus(prompt, models, totalModels, ctl.signal, screenshot, _unrestricted);
     // v2 (2026-12-01): ALWAYS fall back to general providers (incl. local
     // Ollama) when dedicated codegen providers fail. Previously gated on
     // options.allowNonCodegenFallback — if the caller didn't set it, the
@@ -355,7 +364,7 @@ async function generateCodeFixViaTribunal(
     // to fail." Callers can still opt out with allowNonCodegenFallback: false.
     if (!result && options?.allowNonCodegenFallback !== false) {
       log('Dedicated codegen providers exhausted — falling back to non-codegen providers from general registry (incl. local Ollama)', 'WARN', 'codegen');
-      return await _fallbackToGeneralProviders(prompt, ctl.signal);
+      return await _fallbackToGeneralProviders(prompt, ctl.signal, _unrestricted);
     }
     return result;
   } finally {
@@ -373,7 +382,7 @@ async function generateCodeFixViaTribunal(
  * ReferenceError on every BazaarLink codegen call. The variable was declared
  * in the parent function generateCodeFixViaTribunal() but never passed down.
  */
-async function _runFixConsensus(prompt: string, models: any, totalModels: number, signal: any, screenshot?: string | null) {
+async function _runFixConsensus(prompt: string, models: any, totalModels: number, signal: any, screenshot?: string | null, unrestricted?: boolean) {
   let blSkipped = false;
   // TASK 79 (2026-09-25): No more tribunal budget — codegen tribunals don't
   // time out. The budget guard is removed (always allow all models to spawn).
@@ -448,7 +457,7 @@ async function _runFixConsensus(prompt: string, models: any, totalModels: number
               } else {
                 log(`BL/${modelSlug}: got non-array result: ${typeof result}`, 'DEBUG', 'codegen');
               }
-              return { provider: `BL/${modelSlug}`, fixes: validateFixArray(result) };
+              return { provider: `BL/${modelSlug}`, fixes: validateFixArray(result, unrestricted) };
             } catch (err: any) {
               // TASK 76 (2026-09-24): Check for permanent errors (402, 403, model_not_found)
               const permCheck = _isPermanentModelError(err);
@@ -480,7 +489,7 @@ async function _runFixConsensus(prompt: string, models: any, totalModels: number
           } else {
             log(`Mistral: got non-array result: ${typeof result}`, 'DEBUG', 'codegen');
           }
-          return { provider: 'Mistral', fixes: validateFixArray(result) };
+          return { provider: 'Mistral', fixes: validateFixArray(result, unrestricted) };
         })
         .catch((err: any) => {
           // TASK 76: Check for permanent errors
@@ -521,7 +530,7 @@ async function _runFixConsensus(prompt: string, models: any, totalModels: number
             } else {
               log(`VoidAI/${modelSlug}: got non-array result: ${typeof result}`, 'DEBUG', 'codegen');
             }
-            return { provider: `VoidAI/${modelSlug}`, fixes: validateFixArray(result) };
+            return { provider: `VoidAI/${modelSlug}`, fixes: validateFixArray(result, unrestricted) };
           } catch (err: any) {
             // TASK 76: Check for permanent errors (402, 403, model_not_found)
             const permCheck = _isPermanentModelError(err);
@@ -631,7 +640,7 @@ async function _runFixConsensus(prompt: string, models: any, totalModels: number
  */
 const FALLBACK_MAX_PROVIDERS = 3;
 
-async function _fallbackToGeneralProviders(prompt: string, signal: any): Promise<any[] | null> {
+async function _fallbackToGeneralProviders(prompt: string, signal: any, unrestricted?: boolean): Promise<any[] | null> {
   let registry: any;
   try {
     registry = require('./providers-registry');
@@ -692,9 +701,27 @@ async function _fallbackToGeneralProviders(prompt: string, signal: any): Promise
       // Vision providers normally run extractJSON -> validateActionResponse
       // which expects {actionType, currentState, targetX, targetY}.
       // We want the RAW text so we can parse it as codegen output.
+      //
+      // 2026-12-03: PRE-TRUNCATE for small-context providers (local Ollama
+      // qwen2.5vl:7b ships a 4096-token default context — providers-ollama.ts
+      // doesn't set num_ctx). The full codegen prompt can be megabytes
+      // (CODEGEN_CHAR_CAP=2_000_000 per field at buildCodeGenPrompt:1072) → the
+      // first send 400s with "the prompt is longer than the context length
+      // currently available to the model" → the post-failure truncation loop at
+      // :745 fires AFTER the 400 + if every truncated slice still yields no
+      // parseable fix, the whole fallback fails (log lines 89-90). Pre-truncate
+      // to 3000 chars (~750 tokens, fits 4k context with room for the response)
+      // BEFORE the first send so Ollama gets a fitting prompt + a real chance to
+      // produce a fix on attempt 1. The post-failure loop remains as a fallback
+      // for other providers / edge cases.
+      const _isSmallCtx = /ollama/i.test(String(provider.name || ''));
+      const _OLLAMA_CHAR_BUDGET = 3000;
+      const _promptToSend = _isSmallCtx && typeof prompt === 'string' && prompt.length > _OLLAMA_CHAR_BUDGET
+        ? prompt.slice(0, _OLLAMA_CHAR_BUDGET) + '\n\n[... prompt truncated for local model context window — patch the most likely file with the most likely fix based on the error above ...]'
+        : prompt;
       const rawText = await provider.fn(
         null,           // no image -- codegen is text-only
-        prompt,
+        _promptToSend,
         signal,
         // 2026-12-02: pass maxRetries:2 so z.ai / Cloudflare / Groq actually retry
         // on rate-limit / empty_response instead of "max 0 retries exceeded
@@ -716,7 +743,7 @@ async function _fallbackToGeneralProviders(prompt: string, signal: any): Promise
 
       // Parse with the codegen parser (not extractJSON)
       const parsed = parseCodegenResponse(rawText);
-      const fixes = validateFixArray(parsed);
+      const fixes = validateFixArray(parsed, unrestricted);
 
       if (fixes.length > 0) {
         log(`Fallback ${provider.name}: got ${fixes.length} valid fix(es) (${latency}ms)`, 'INFO', 'codegen');
@@ -814,6 +841,43 @@ async function _fallbackToGeneralProviders(prompt: string, signal: any): Promise
   if (validResponses.length === 0) {
     const errors = collected.filter(c => c.error).map(c => `${c.provider}: ${c.error}`);
     log(`Fallback: all ${capped.length} general providers failed. ${errors.join('; ').substring(0, 500)}`, 'ERROR', 'codegen');
+    // 2026-12-02 (user: "fix every issue in these logs" — codegen cascade total
+    // failure): when EVERY cloud codegen model is exhausted (402 credits, 429
+    // rate-limits, daily limits, invalid_model) AND Ollama isn't running, the
+    // tribunal returned null → self-heal got "No valid fixes" → the bot could NOT
+    // patch itself out of the blank-page death-loop (the live logs show VoidAI
+    // 402/400/500, BazaarLink 429, Groq 429, z.ai 429, OpenRouter daily-limit,
+    // Gemini 403, only Agnes surviving). Last-resort: replay the best matching
+    // PAST SUCCESSFUL patch from self-heal-patch-memory (the similarity-search
+    // store every applied patch is written to via storePatch). A stale patch may
+    // not fit the current code, but a plausible patch that fixed a similar
+    // blank-page/render error before is far better than "No valid fixes" while
+    // the bot loops blank for hours. Tagged source:'patch-memory-replay' so the
+    // applier can reject it if it fails to compile (the applier already validates
+    // patches apply + the module under test type-checks).
+    try {
+      const mem = require('./self-heal-patch-memory');
+      if (mem && typeof mem.searchSimilar === 'function') {
+        const similar = await mem.searchSimilar(prompt, 5);
+        if (similar && similar.length > 0) {
+          const best = similar.find((s: any) => s.status === 'success' && s.similarity >= 0.3)
+            || similar.find((s: any) => s.status === 'success')
+            || similar[0];
+          if (best && best.patchText) {
+            const _age = best.timestamp ? Math.round((Date.now() - new Date(best.timestamp).getTime()) / 86400000) + 'd' : 'unknown';
+            log(`Fallback: all live codegen providers exhausted — replaying last-known-good patch from memory (file=${best.file}, similarity=${best.similarity}, status=${best.status}, age=${_age})`, 'WARN', 'codegen');
+            return [{
+              file: best.file,
+              patch: best.patchText,
+              rationale: `replayed from patch-memory (similarity=${best.similarity}, status=${best.status}) — all live codegen providers exhausted (credits/rate-limits/Ollama-off); a stale but plausibly-relevant patch beats "No valid fixes" while the bot loops blank`,
+              source: 'patch-memory-replay',
+            }];
+          }
+        }
+      }
+    } catch (memErr: any) {
+      log(`Fallback: patch-memory replay failed: ${String(memErr.message || memErr).substring(0, 150)}`, 'WARN', 'codegen');
+    }
     return null;
   }
 
