@@ -3,26 +3,26 @@ let errors=0;
 let samples=0;
 let failures=0;
 const seen=new Set<string>();
-const safeId = Number.isSafeInteger(workerId) && workerId >= 0 && workerId <= 999 ? workerId : 0;
+const safeId=Number.isSafeInteger(workerId)&&workerId>=0&&workerId<=999?workerId:0;
 function emit(body: string) {
 try{log(`[WORKER-${safeId}] [render-signal] ${body}`, 'DEBUG', 'parallel');}catch{}
 }
 function source(error: any): string {
 try {
 const app=new URL(appUrl);
-if (!['http:', 'https:'].includes(app.protocol)) return 'unknown';
-const stack = typeof error?.stack === 'string' ? error.stack.slice(0,16384) : '';
-for (const line of stack.split('\n').slice(1, 41)) {
-const match = line.match(/https?:\/\/[^\s)\]]+?:\d{1,9}:\d{1,9}(?=\)|\s|$)/i);
-if (!match) continue;
-const parsed = new URL(match[0].replace(/:\d{1,9}:\d{1,9}$/, ''));
-return parsed.origin === app.origin ? 'app' : 'foreign';
+if(!['http:','https:'].includes(app.protocol))return 'unknown';
+const stack=typeof error?.stack==='string'?error.stack.slice(0,16384):'';
+for(const line of stack.split('\n').slice(1,41)){
+const match=line.match(/https?:\/\/[^\s)\]]+?:\d{1,9}:\d{1,9}(?=\)|\s|$)/i);
+if(!match)continue;
+const parsed=new URL(match[0].replace(/:\d{1,9}:\d{1,9}$/, ''));
+return parsed.origin===app.origin?'app':'foreign';
 }
 } catch {}
 return 'unknown';
 }
 try {
-try{page.on('requestfailed',(req:any)=>{try{if(failures++<3){const e=req.failure()?.errorText;emit(`request-failed reset=${e==='net::ERR_CONNECTION_RESET'} timeout=${e==='net::ERR_CONNECTION_TIMED_OUT'} abort=${e==='net::ERR_ABORTED'}`)}}catch{}})}catch{}
+try{page.on('requestfailed',(req:any)=>{try{if(failures++<3){const e=req.failure()?.errorText;emit(`request-failed reset=${e==='net::ERR_CONNECTION_RESET'} timeout=${e==='net::ERR_CONNECTION_TIMED_OUT'} abort=${e==='net::ERR_ABORTED'} dns=${e==='net::ERR_NAME_NOT_RESOLVED'}`)}}catch{}})}catch{}
 page.on('pageerror', (error: any) => {
 try {
 if(errors>=4)return;
