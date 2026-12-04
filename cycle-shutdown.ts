@@ -30,6 +30,7 @@ async function gracefulShutdown(signal: any) {
     } catch (err: any) { const msg = err instanceof Error ? err.message : String(err); log(`Shutdown hook failed: ${msg}`, 'ERROR', 'shutdown'); }
     finally { if (timeout !== undefined) clearTimeout(timeout); }
   }
+  try { log('Shutdown hook processing complete', 'INFO', 'shutdown'); } catch {}
 }
 
 // SIGTERM/SIGINT handlers are registered in agent.js to avoid duplicate races.
