@@ -1,17 +1,17 @@
 export function attachRenderSignals(page: any, workerId: number, log: any, appUrl: string): { sample: (reason: string) => void } {
 let errors=0;
-let samples = 0;
+let samples=0;
 let failures=0;
-const seen = new Set<string>();
+const seen=new Set<string>();
 const safeId = Number.isSafeInteger(workerId) && workerId >= 0 && workerId <= 999 ? workerId : 0;
 function emit(body: string) {
 try { log(`[WORKER-${safeId}] [render-signal] ${body}`, 'DEBUG', 'parallel'); } catch {}
 }
 function source(error: any): string {
 try {
-const app = new URL(appUrl);
+const app=new URL(appUrl);
 if (!['http:', 'https:'].includes(app.protocol)) return 'unknown';
-const stack = typeof error?.stack === 'string' ? error.stack.slice(0, 16384) : '';
+const stack = typeof error?.stack === 'string' ? error.stack.slice(0,16384) : '';
 for (const line of stack.split('\n').slice(1, 41)) {
 const match = line.match(/https?:\/\/[^\s)\]]+?:\d{1,9}:\d{1,9}(?=\)|\s|$)/i);
 if (!match) continue;
@@ -22,7 +22,7 @@ return parsed.origin === app.origin ? 'app' : 'foreign';
 return 'unknown';
 }
 try {
-try{page.on('requestfailed',(req:any)=>{try{if(failures++<3)emit(`request-failed reset=${req.failure()?.errorText==='net::ERR_CONNECTION_RESET'}`)}catch{}})}catch{}
+try{page.on('requestfailed',(req:any)=>{try{if(failures++<3){const e=req.failure()?.errorText;emit(`request-failed reset=${e==='net::ERR_CONNECTION_RESET'} abort=${e==='net::ERR_ABORTED'}`)}}catch{}})}catch{}
 page.on('pageerror', (error: any) => {
 try {
 if (errors >= 4) return;
@@ -33,17 +33,17 @@ emit(`page-error kind=${kind} source=${source(error)}`);
 });
 } catch {}
 function sample(reason: string): void {
-if (!['render', 'cards-empty', 'card-inspection-failed'].includes(reason) || seen.has(reason) || samples >= 3) return;
-seen.add(reason); samples++;
+if (!['render','cards-empty','card-inspection-failed'].includes(reason) || seen.has(reason) || samples >= 3) return;
+seen.add(reason);samples++;
 try {
 Promise.resolve(page.evaluate(() => {
 const cap = (n: number) => Math.min(n, 100);
-const r = { ready: 'unknown', frame: 0, frameReadable: 0, frameUnreadable: 0,
-frameComplete: 0, canvas: 0, canvasNonzero: 0, shadowOpen: 0,
-cardsTop: 0, cardsShadow: 0, cardsFrame: 0, nodesCapped: 0 };
-if (['loading', 'interactive', 'complete'].includes(document.readyState)) r.ready = document.readyState;
+const r = {ready: 'unknown',frame: 0,frameReadable: 0,frameUnreadable: 0,
+frameComplete: 0,canvas: 0,canvasNonzero: 0,shadowOpen: 0,
+cardsTop: 0,cardsShadow: 0,cardsFrame: 0,nodesCapped: 0};
+if (['loading','interactive','complete'].includes(document.readyState)) r.ready = document.readyState;
 const roots: Array<{root: any; area: string}> = [{root: document, area: 'top'}];
-let visited = 0;
+let visited=0;
 while (roots.length && visited < 1500) {
 const entry = roots.shift()!;
 const walker = document.createTreeWalker(entry.root, NodeFilter.SHOW_ELEMENT);
@@ -81,13 +81,13 @@ if (visited >= 1500 || roots.length) r.nodesCapped = 1;
 return r;
 })).then((r: any) => {
 try {
-const ready = ['loading', 'interactive', 'complete'].includes(r?.ready) ? r.ready : 'unknown';
-const keys = ['frame', 'frameReadable', 'frameUnreadable', 'frameComplete', 'canvas', 'canvasNonzero', 'shadowOpen', 'cardsTop', 'cardsShadow', 'cardsFrame', 'nodesCapped'];
+const ready = ['loading','interactive','complete'].includes(r?.ready) ? r.ready : 'unknown';
+const keys = ['frame','frameReadable','frameUnreadable','frameComplete','canvas','canvasNonzero','shadowOpen','cardsTop','cardsShadow','cardsFrame','nodesCapped'];
 if (!keys.every(k => Number.isInteger(r?.[k]) && r[k] >= 0 && r[k] <= (k === 'nodesCapped' ? 1 : 100))) throw new Error();
 emit(`snapshot checkpoint=${reason} result=ok ready=${ready} ` + keys.map(k => `${k}=${r[k]}`).join(' '));
 } catch { emit(`snapshot checkpoint=${reason} result=error`); }
 }).catch(() => emit(`snapshot checkpoint=${reason} result=error`));
 } catch { emit(`snapshot checkpoint=${reason} result=error`); }
 }
-return { sample };
+return{sample};
 }
