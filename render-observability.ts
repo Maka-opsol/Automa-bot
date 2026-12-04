@@ -25,10 +25,10 @@ try {
 try{page.on('requestfailed',(req:any)=>{try{if(failures++<3){const e=req.failure()?.errorText;emit(`request-failed reset=${e==='net::ERR_CONNECTION_RESET'} timeout=${e==='net::ERR_CONNECTION_TIMED_OUT'} abort=${e==='net::ERR_ABORTED'}`)}}catch{}})}catch{}
 page.on('pageerror', (error: any) => {
 try {
-if (errors >= 4) return;
+if(errors>=4)return;
 errors++;
 const kind = error?.message === 'pdfjsLib is not defined' ? 'pdf-reference' : 'other';
-emit(`page-error kind=${kind} source=${source(error)}`);
+emit(`page-error kind=${kind} type=${error?.name==='TypeError'} source=${source(error)}`);
 } catch {}
 });
 } catch {}
@@ -44,15 +44,15 @@ cardsTop:0,cardsShadow:0,cardsFrame:0,nodesCapped:0,nodes:0};
 if (['loading','interactive','complete'].includes(document.readyState)) r.ready = document.readyState;
 const roots: Array<{root: any; area: string}> = [{root: document, area: 'top'}];
 let visited=0;
-while (roots.length && visited < 1500) {
+while(roots.length&&visited<1500){
 const entry = roots.shift()!;
 const walker = document.createTreeWalker(entry.root, NodeFilter.SHOW_ELEMENT);
 let el: any;
 while (visited<1500&&(el=walker.nextNode())) {
 visited++;
 if (el.matches('[class*="card"], [role="listitem"], .module-card')) {
-if (entry.area === 'top') r.cardsTop = cap(r.cardsTop + 1);
-else if (entry.area === 'shadow') r.cardsShadow = cap(r.cardsShadow + 1);
+if(entry.area==='top') r.cardsTop=cap(r.cardsTop+1);
+else if(entry.area==='shadow') r.cardsShadow=cap(r.cardsShadow+1);
 else r.cardsFrame=cap(r.cardsFrame+1);
 }
 if(el.localName==='canvas'){
@@ -70,7 +70,7 @@ const doc=el.contentDocument;
 if(!doc) r.frameUnreadable=cap(r.frameUnreadable+1);
 else {
 r.frameReadable=cap(r.frameReadable+1);
-if (doc.readyState === 'complete') r.frameComplete = cap(r.frameComplete + 1);
+if(doc.readyState==='complete') r.frameComplete=cap(r.frameComplete+1);
 if(roots.length<1500)roots.push({root: doc, area: 'frame'});
 }
 } catch { r.frameUnreadable=cap(r.frameUnreadable+1); }
