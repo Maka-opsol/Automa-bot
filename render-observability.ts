@@ -22,7 +22,7 @@ return parsed.origin === app.origin ? 'app' : 'foreign';
 return 'unknown';
 }
 try {
-try{page.on('requestfailed',(req:any)=>{try{if(failures++<3){const e=req.failure()?.errorText;emit(`request-failed reset=${e==='net::ERR_CONNECTION_RESET'} abort=${e==='net::ERR_ABORTED'}`)}}catch{}})}catch{}
+try{page.on('requestfailed',(req:any)=>{try{if(failures++<3){const e=req.failure()?.errorText;emit(`request-failed reset=${e==='net::ERR_CONNECTION_RESET'} timeout=${e==='net::ERR_CONNECTION_TIMED_OUT'} abort=${e==='net::ERR_ABORTED'}`)}}catch{}})}catch{}
 page.on('pageerror', (error: any) => {
 try {
 if (errors >= 4) return;
@@ -40,7 +40,7 @@ Promise.resolve(page.evaluate(() => {
 const cap = (n: number) => Math.min(n, 100);
 const r = {ready: 'unknown',frame: 0,frameReadable: 0,frameUnreadable: 0,
 frameComplete: 0,canvas: 0,canvasNonzero: 0,shadowOpen: 0,
-cardsTop: 0,cardsShadow: 0,cardsFrame: 0,nodesCapped: 0,nodes: 0};
+cardsTop:0,cardsShadow:0,cardsFrame:0,nodesCapped:0,nodes:0};
 if (['loading','interactive','complete'].includes(document.readyState)) r.ready = document.readyState;
 const roots: Array<{root: any; area: string}> = [{root: document, area: 'top'}];
 let visited=0;
@@ -48,37 +48,37 @@ while (roots.length && visited < 1500) {
 const entry = roots.shift()!;
 const walker = document.createTreeWalker(entry.root, NodeFilter.SHOW_ELEMENT);
 let el: any;
-while (visited < 1500 && (el = walker.nextNode())) {
+while (visited<1500&&(el=walker.nextNode())) {
 visited++;
 if (el.matches('[class*="card"], [role="listitem"], .module-card')) {
 if (entry.area === 'top') r.cardsTop = cap(r.cardsTop + 1);
 else if (entry.area === 'shadow') r.cardsShadow = cap(r.cardsShadow + 1);
-else r.cardsFrame = cap(r.cardsFrame + 1);
+else r.cardsFrame=cap(r.cardsFrame+1);
 }
 if(el.localName==='canvas'){
 r.canvas=cap(r.canvas+1);
-if (el.width > 0 && el.height > 0) r.canvasNonzero = cap(r.canvasNonzero + 1);
+if(el.width>0&&el.height>0) r.canvasNonzero=cap(r.canvasNonzero+1);
 }
 if(el.shadowRoot){
-r.shadowOpen = cap(r.shadowOpen + 1);
+r.shadowOpen=cap(r.shadowOpen+1);
 if(roots.length<1500)roots.push({root: el.shadowRoot, area: entry.area === 'frame' ? 'frame' : 'shadow'});
 }
 if(el.localName==='iframe'){
 r.frame=cap(r.frame+1);
 try {
 const doc=el.contentDocument;
-if (!doc) r.frameUnreadable = cap(r.frameUnreadable + 1);
+if(!doc) r.frameUnreadable=cap(r.frameUnreadable+1);
 else {
-r.frameReadable = cap(r.frameReadable + 1);
+r.frameReadable=cap(r.frameReadable+1);
 if (doc.readyState === 'complete') r.frameComplete = cap(r.frameComplete + 1);
 if(roots.length<1500)roots.push({root: doc, area: 'frame'});
 }
-} catch { r.frameUnreadable = cap(r.frameUnreadable + 1); }
+} catch { r.frameUnreadable=cap(r.frameUnreadable+1); }
 }
 }
 }
 r.nodes=cap(visited);
-if (visited >= 1500 || roots.length) r.nodesCapped = 1;
+if(visited>=1500||roots.length) r.nodesCapped=1;
 return r;
 })).then((r: any) => {
 try {
