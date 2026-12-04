@@ -5,7 +5,7 @@ let failures=0;
 const seen=new Set<string>();
 const safeId = Number.isSafeInteger(workerId) && workerId >= 0 && workerId <= 999 ? workerId : 0;
 function emit(body: string) {
-try { log(`[WORKER-${safeId}] [render-signal] ${body}`, 'DEBUG', 'parallel'); } catch {}
+try{log(`[WORKER-${safeId}] [render-signal] ${body}`, 'DEBUG', 'parallel');}catch{}
 }
 function source(error: any): string {
 try {
@@ -40,7 +40,7 @@ Promise.resolve(page.evaluate(() => {
 const cap = (n: number) => Math.min(n, 100);
 const r = {ready: 'unknown',frame: 0,frameReadable: 0,frameUnreadable: 0,
 frameComplete: 0,canvas: 0,canvasNonzero: 0,shadowOpen: 0,
-cardsTop: 0,cardsShadow: 0,cardsFrame: 0,nodesCapped: 0};
+cardsTop: 0,cardsShadow: 0,cardsFrame: 0,nodesCapped: 0,nodes: 0};
 if (['loading','interactive','complete'].includes(document.readyState)) r.ready = document.readyState;
 const roots: Array<{root: any; area: string}> = [{root: document, area: 'top'}];
 let visited=0;
@@ -55,34 +55,35 @@ if (entry.area === 'top') r.cardsTop = cap(r.cardsTop + 1);
 else if (entry.area === 'shadow') r.cardsShadow = cap(r.cardsShadow + 1);
 else r.cardsFrame = cap(r.cardsFrame + 1);
 }
-if (el.localName === 'canvas') {
-r.canvas = cap(r.canvas + 1);
+if(el.localName==='canvas'){
+r.canvas=cap(r.canvas+1);
 if (el.width > 0 && el.height > 0) r.canvasNonzero = cap(r.canvasNonzero + 1);
 }
-if (el.shadowRoot) {
+if(el.shadowRoot){
 r.shadowOpen = cap(r.shadowOpen + 1);
-if (roots.length < 1500) roots.push({root: el.shadowRoot, area: entry.area === 'frame' ? 'frame' : 'shadow'});
+if(roots.length<1500)roots.push({root: el.shadowRoot, area: entry.area === 'frame' ? 'frame' : 'shadow'});
 }
-if (el.localName === 'iframe') {
-r.frame = cap(r.frame + 1);
+if(el.localName==='iframe'){
+r.frame=cap(r.frame+1);
 try {
-const doc = el.contentDocument;
+const doc=el.contentDocument;
 if (!doc) r.frameUnreadable = cap(r.frameUnreadable + 1);
 else {
 r.frameReadable = cap(r.frameReadable + 1);
 if (doc.readyState === 'complete') r.frameComplete = cap(r.frameComplete + 1);
-if (roots.length < 1500) roots.push({root: doc, area: 'frame'});
+if(roots.length<1500)roots.push({root: doc, area: 'frame'});
 }
 } catch { r.frameUnreadable = cap(r.frameUnreadable + 1); }
 }
 }
 }
+r.nodes=cap(visited);
 if (visited >= 1500 || roots.length) r.nodesCapped = 1;
 return r;
 })).then((r: any) => {
 try {
-const ready = ['loading','interactive','complete'].includes(r?.ready) ? r.ready : 'unknown';
-const keys = ['frame','frameReadable','frameUnreadable','frameComplete','canvas','canvasNonzero','shadowOpen','cardsTop','cardsShadow','cardsFrame','nodesCapped'];
+const ready=['loading','interactive','complete'].includes(r?.ready) ? r.ready : 'unknown';
+const keys=['frame','frameReadable','frameUnreadable','frameComplete','canvas','canvasNonzero','shadowOpen','cardsTop','cardsShadow','cardsFrame','nodesCapped','nodes'];
 if (!keys.every(k => Number.isInteger(r?.[k]) && r[k] >= 0 && r[k] <= (k === 'nodesCapped' ? 1 : 100))) throw new Error();
 emit(`snapshot checkpoint=${reason} result=ok ready=${ready} ` + keys.map(k => `${k}=${r[k]}`).join(' '));
 } catch { emit(`snapshot checkpoint=${reason} result=error`); }
