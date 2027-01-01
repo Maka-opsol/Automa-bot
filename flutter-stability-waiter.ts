@@ -55,16 +55,23 @@ class FlutterStabilityWaiter {
 
     try {
       while (Date.now() < deadline) {
-        const snapshot = await this._captureSnapshot(page);
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) break;
+        const snapshot = await this._captureSnapshot(page, remainingMs);
         if (snapshot === null) {
           // A failed capture breaks the consecutive stability evidence.
           // Require fresh snapshots after navigation, timeout, or a crash.
           previous = null;
           stableRun = 0;
-          await sleep(this._adaptivePoll(stableRun));
+          const remainingAfterFailure = deadline - Date.now();
+          if (remainingAfterFailure <= 0) break;
+          await sleep(Math.min(this._adaptivePoll(stableRun), remainingAfterFailure));
           continue;
         }
 
+        // A snapshot that completes at or after the deadline is not evidence
+        // that the page stabilized within the caller's requested budget.
+        if (Date.now() >= deadline) break;
         const isStable = previous !== null && this._isStable(previous, snapshot);
 
         if (isStable) {
@@ -78,7 +85,9 @@ class FlutterStabilityWaiter {
         }
 
         previous = snapshot;
-        await sleep(this._adaptivePoll(stableRun));
+        const remainingAfterCapture = deadline - Date.now();
+        if (remainingAfterCapture <= 0) break;
+        await sleep(Math.min(this._adaptivePoll(stableRun), remainingAfterCapture));
       }
     } catch (e: any) {
       logError('Stability wait errored', e);
@@ -92,8 +101,10 @@ class FlutterStabilityWaiter {
    * Capture a multi-signal stability snapshot from the page.
    * Returns null if page.evaluate times out or throws.
    */
-  private async _captureSnapshot(page: any): Promise<StabilitySnapshot | null> {
+  private async _captureSnapshot(page: any, remainingMs?: number): Promise<StabilitySnapshot | null> {
     try {
+      const evalTimeoutMs = Math.min(this.EVAL_TIMEOUT_MS, remainingMs ?? this.EVAL_TIMEOUT_MS);
+      if (evalTimeoutMs <= 0) return null;
       // Wrap in a race against a per-poll timeout to prevent hangs on frozen pages.
       // On Render free plan, a hung evaluate would waste the entire cycle budget.
       const result = await Promise.race([
@@ -136,7 +147,7 @@ class FlutterStabilityWaiter {
 
           return { semanticsCount, domCount, bodyHeight, networkIdle };
         }),
-        sleep(this.EVAL_TIMEOUT_MS).then(() => null),
+        sleep(evalTimeoutMs).then(() => null),
       ]);
 
       if (result === null) return null;
