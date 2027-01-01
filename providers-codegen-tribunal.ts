@@ -107,7 +107,19 @@ const PATCHABLE_PREFIXES = [
 ];
 
 function _isPatchableFile(file: string): boolean {
-  return PATCHABLE_PREFIXES.some(p => file.startsWith(p));
+  // 2027-01-01: ROOT-FILE support. The live logs showed the heal's ONLY valid
+  // fix — `selectors.ts`, a real repository-root file — rejected with "does not
+  // match patchable prefixes" while every cloud codegen model was out of
+  // credits, so the heal produced NOTHING and the login-stagnation loop kept
+  // spinning. Root-level files (single path segment) are now accepted
+  // alongside the prefix list. The other guards stay fully intact: the on-disk
+  // existence check in validateFix still rejects hallucinated filenames, path
+  // traversal is impossible without '/', and dotfiles stay excluded. This also
+  // matches the dashboard's own submission rules, which accept repository-root
+  // files (validatePatchPath ROOT_FILE_EXTENSIONS).
+  const isRootFile = !file.includes('/') && !file.startsWith('.')
+    && /\.(ts|tsx|js|jsx|mjs|cjs|json|ya?ml|sh)$/i.test(file);
+  return isRootFile || PATCHABLE_PREFIXES.some(p => file.startsWith(p));
 }
 
 function validateFix(fix: any, unrestricted?: boolean) {
@@ -731,6 +743,23 @@ async function _fallbackToGeneralProviders(prompt: string, signal: any, unrestri
         return _origFn(base64Image, prompt, signal, { ...options, model: options.model || _ollamaCodeModel });
       };
       log(`Fallback: Ollama wrapped to use CODEGEN model '${_ollamaCodeModel}' (not the VL default qwen2.5vl:7b) — a code model produces parseable {file,change,patch} JSON instead of prose`, 'INFO', 'codegen');
+    }
+  }
+
+  // 2027-01-01: OLLAMA FIRST in the fallback order (user directive: "Ollama is
+  // quite literally our first and last resort... we never stop using it").
+  // The live logs burned ~30s per heal round on Groq 429-cooldown spam (8
+  // truncated retries + a 413), a z.ai 429, and an Agnes 500 BEFORE Ollama —
+  // local, free, always-on — got its turn. With Ollama first, a dead-cloud
+  // carousel can no longer delay or starve the heal; cloud providers remain
+  // after it as the last resort (the "and last" half of the directive is the
+  // cloud fallback when Ollama itself fails).
+  {
+    const _ollamaIdx = capped.findIndex((p: any) => p.name === 'Ollama');
+    if (_ollamaIdx > 0) {
+      const [_ollama] = capped.splice(_ollamaIdx, 1);
+      capped.unshift(_ollama);
+      log(`Fallback: Ollama moved to FRONT of the fallback order (${capped.map((p: any) => p.name).join(', ')}) — local-first; cloud providers are the last resort`, 'INFO', 'codegen');
     }
   }
 
