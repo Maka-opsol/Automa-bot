@@ -47,6 +47,7 @@ class FlutterStabilityWaiter {
     const isRenderFree = !process.env.RENDER_SERVICE_TYPE || process.env.RENDER_SERVICE_TYPE === 'free';
     const defaultTimeout = isRenderFree ? 10000 : 15000;
     const timeout = timeoutMs ?? getCONFIG.FLUTTER_STABILITY_TIMEOUT_MS ?? defaultTimeout;
+    const waitStartedAt = Date.now();
 
     log('Waiting for Flutter UI to stabilize (multi-signal)...', 'DEBUG', 'stability');
     const deadline = Date.now() + timeout;
@@ -103,7 +104,7 @@ class FlutterStabilityWaiter {
     const diagnostic = latestSnapshot === null
       ? (captureFailureCount > 0 ? 'snapshot-capture-failed' : 'no-snapshot')
       : (latestSnapshot.domCount === 0 && latestSnapshot.semanticsCount === 0 ? 'blank-render-signals' : 'structural-instability');
-    log(`Stability timeout diagnostic: reason=${diagnostic} captureFailures=${captureFailureCount} blankSnapshots=${blankSnapshotCount} semantics=${latestSnapshot?.semanticsCount ?? 'none'} dom=${latestSnapshot?.domCount ?? 'none'} height=${latestSnapshot?.bodyHeight ?? 'none'}`, 'WARN', 'stability');
+    log(`Stability timeout diagnostic: timeoutMs=${timeout} elapsedMs=${Date.now() - waitStartedAt} reason=${diagnostic} captureFailures=${captureFailureCount} blankSnapshots=${blankSnapshotCount} semantics=${latestSnapshot?.semanticsCount ?? 'none'} dom=${latestSnapshot?.domCount ?? 'none'} height=${latestSnapshot?.bodyHeight ?? 'none'}`, 'WARN', 'stability');
     log('Stability wait timed out, proceeding anyway.', 'WARN', 'stability');
     return false;
   }
