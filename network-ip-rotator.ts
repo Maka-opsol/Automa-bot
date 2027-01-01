@@ -98,6 +98,39 @@ function _isProxyBlacklisted(proxy: string, now: number = Date.now()): boolean {
   const until = _proxyBlacklistUntil.get(proxy);
   return !!until && until > now;
 }
+
+// ─── HOST-aware failure tracking (2027-01-01) ───────────────────────────────
+// Live logs (2027-01-01 09:12–09:38): the "rotated" 24-proxy pool was actually
+// N ports on ONE host — every rotation landed on 20.33.10.79 (:9400, :80, …)
+// and every login/navigation attempt failed identically with
+// ERR_TUNNEL_CONNECTION_FAILED / ERR_CONNECTION_RESET / ERR_TIMED_OUT. The
+// bot burned 25+ minutes cycling ports of a single dead host while all 3
+// workers sat in `logging_in`, because per-PROXY blacklisting needs 3 fails
+// × 24 ports and then 3 full pool-exhaustion events before the DIRECT
+// escalation — roughly 1.5+ hours worst case. Track failures per HOST too:
+// 3 tunnel-class failures on ANY port of a host blacklists the WHOLE host,
+// and a pool whose few distinct hosts are all dead escalates to DIRECT on the
+// first exhaustion event instead of the third. clearProxyBlacklist() wipes
+// per-PROXY entries (transient ERR_ABORTED forgiveness) but deliberately does
+// NOT wipe host evidence — a dead host is not transient.
+const PROXY_HOST_FAIL_THRESHOLD = 3;                // 3 tunnel-class fails on any port of the host
+const PROXY_HOST_FAIL_WINDOW_MS = 10 * 60 * 1000;  // within a 10-min rolling window
+const PROXY_HOST_BLACKLIST_MS = 15 * 60 * 1000;    // blacklist the whole host 15 min
+const PROXY_HOST_MIN_DISTINCT_FOR_EVENTS = 2;      // pools with <=2 distinct hosts escalate immediately
+const _hostFailures = new Map<string, number[]>();
+const _hostBlacklistUntil = new Map<string, number>();
+
+function _proxyHostOf(proxyUrl: string): string {
+  try { return new URL(proxyUrl).hostname.toLowerCase(); }
+  catch { return String(proxyUrl).replace(/^\w+:\/\//, '').split(/[:/]/)[0].toLowerCase(); }
+}
+function _isHostBlacklisted(proxyUrl: string, now: number = Date.now()): boolean {
+  const until = _hostBlacklistUntil.get(_proxyHostOf(proxyUrl));
+  return !!until && until > now;
+}
+function _distinctProxyHosts(): Set<string> {
+  return new Set(_proxyUrls.map(_proxyHostOf));
+}
 // Drop failure timestamps outside the rolling window; return the survivors.
 function _pruneProxyFailures(proxy: string, now: number): number[] {
   const ts = (_proxyFailures.get(proxy) || []).filter(t => now - t < PROXY_FAIL_WINDOW_MS);
@@ -683,6 +716,20 @@ function recordNetworkError(error: any, context?: { url?: string; cycleCount?: n
       _proxyBlacklistUntil.set(rec.proxy, now + PROXY_BLACKLIST_MS);
       log(`[IP] Proxy ${rec.proxy} blacklisted for ${PROXY_BLACKLIST_MS / 1000}s after ${ts.length} runtime failures (${errorType}) — will be skipped by rotation`, 'WARN', 'ip-rotator');
     }
+    // 2027-01-01: HOST-level failure accounting. Three tunnel-class failures on
+    // ANY port of a host blacklist the ENTIRE host — a pool of 24 ports on one
+    // machine is ONE failure domain, not 24 chances.
+    const host = _proxyHostOf(rec.proxy);
+    if (host) {
+      const hts = (_hostFailures.get(host) || []).filter(t => now - t < PROXY_HOST_FAIL_WINDOW_MS);
+      hts.push(now);
+      _hostFailures.set(host, hts);
+      if (hts.length >= PROXY_HOST_FAIL_THRESHOLD && !_isHostBlacklisted(rec.proxy, now)) {
+        _hostBlacklistUntil.set(host, now + PROXY_HOST_BLACKLIST_MS);
+        const hostEntries = _proxyUrls.filter(p => _proxyHostOf(p) === host).length;
+        log(`[IP] HOST ${host} blacklisted for ${PROXY_HOST_BLACKLIST_MS / 1000}s after ${hts.length} tunnel-class failures across its ports (${hostEntries} of ${_proxyUrls.length} pool entries share this host) — rotation now skips this host entirely`, 'WARN', 'ip-rotator');
+      }
+    }
   }
   log(`[IP] Network error recorded: ${errorType}${context?.url ? ' @ ' + context.url : ''}${rec.proxy ? ' (via ' + rec.proxy + ')' : ''}`, 'WARN', 'ip-rotator');
 }
@@ -840,11 +887,14 @@ function _rotateProxy(): string | null {
   // blacklisted, clear the blacklist so they all get a fresh chance (the network
   // may have recovered, or the list may have refreshed) rather than returning
   // null and forcing a bypass.
+  // 2027-01-01: also skip proxies whose HOST is blacklisted — a pool of N ports
+  // on one machine (live logs: 24 × 20.33.10.79) is one failure domain, and the
+  // per-port walk must not re-land on the same dead host 23 more times.
   const now = Date.now();
   let chosen = -1;
   for (let i = 0; i < _proxyUrls.length; i++) {
     const idx = (_currentProxyIndex + 1 + i) % _proxyUrls.length;
-    if (!_isProxyBlacklisted(_proxyUrls[idx], now)) { chosen = idx; break; }
+    if (!_isProxyBlacklisted(_proxyUrls[idx], now) && !_isHostBlacklisted(_proxyUrls[idx], now)) { chosen = idx; break; }
   }
   if (chosen === -1) {
     const bl = _proxyUrls.filter(p => _isProxyBlacklisted(p, now)).length;
@@ -856,12 +906,30 @@ function _rotateProxy(): string | null {
     while (_allBlacklistedClearTs.length && now - _allBlacklistedClearTs[0] > PROXY_EXHAUSTION_WINDOW_MS) {
       _allBlacklistedClearTs.shift();
     }
-    if (_allBlacklistedClearTs.length >= PROXY_EXHAUSTION_CLEARS) {
+    // 2027-01-01: escalate IMMEDIATELY (first exhaustion event, not the third)
+    // when (a) the pool has few distinct hosts — a 1-2-host pool has no real
+    // diversity to keep cycling for, or (b) at least one HOST is blacklisted and
+    // every distinct host in the pool is now covered by proxy- or host-level
+    // blacklists — the failure is at the HOST level, so "clear the blacklist and
+    // retry the same hosts" would burn PROXY_BLACKLIST_MS × 3 more rounds before
+    // the old 3-event rule noticed. In the live logs this turns a 25+ minute
+    // all-workers-stuck death loop into a ~1-minute recovery.
+    const distinctHosts = _distinctProxyHosts();
+    const hostBlacklisted = _proxyUrls.some(p => _isHostBlacklisted(p, now));
+    const allHostsCovered = distinctHosts.size > 0
+      && _proxyUrls.every(p => _isProxyBlacklisted(p, now) || _isHostBlacklisted(p, now));
+    const escalateNow = _allBlacklistedClearTs.length >= PROXY_EXHAUSTION_CLEARS
+      || distinctHosts.size <= PROXY_HOST_MIN_DISTINCT_FOR_EVENTS
+      || (hostBlacklisted && allHostsCovered);
+    if (escalateNow) {
       const clears = _allBlacklistedClearTs.length;
       _allBlacklistedClearTs.length = 0;
       _directUntil = now + PROXY_DIRECT_COOLDOWN_MS;
-      log(`[IP] All proxies have failed ${clears}× within ${PROXY_EXHAUSTION_WINDOW_MS / 1000}s — escalating to DIRECT connection for ${PROXY_DIRECT_COOLDOWN_MS / 1000}s (per user directive: skip to direct when proxies keep failing)`, 'WARN', 'ip-rotator');
-      bypassProxy(`all proxies repeatedly failed (${clears}× blacklist exhaustion in ${PROXY_EXHAUSTION_WINDOW_MS / 1000}s) — escalating to direct connection`);
+      const why = distinctHosts.size <= PROXY_HOST_MIN_DISTINCT_FOR_EVENTS
+        ? `pool has only ${distinctHosts.size} distinct host(s) (${Array.from(distinctHosts).join(', ')}) — no diversity to rotate to`
+        : (hostBlacklisted ? 'every distinct host is blacklisted (host-level outage)' : `${clears}× blacklist exhaustion in ${PROXY_EXHAUSTION_WINDOW_MS / 1000}s`);
+      log(`[IP] All proxy paths exhausted (${why}) — escalating to DIRECT connection for ${PROXY_DIRECT_COOLDOWN_MS / 1000}s (per user directive: skip to direct when proxies keep failing); rotation re-enables after the cooldown`, 'WARN', 'ip-rotator');
+      bypassProxy(`all proxy paths exhausted (${why}) — escalating to direct connection`);
       return null;
     }
     log(`[IP] All ${_proxyUrls.length} proxies blacklisted (${bl} active) — clearing blacklist + retrying (network may have recovered) [all-blacklisted event ${_allBlacklistedClearTs.length}/${PROXY_EXHAUSTION_CLEARS}]`, 'WARN', 'ip-rotator');
@@ -892,12 +960,20 @@ function unblockIp(): void {
 /**
  * Manually clear the per-proxy runtime-failure blacklist (2026-12-02). Useful
  * after a network/proxy-list refresh so previously-dead proxies get re-tried.
+ * 2027-01-01: deliberately does NOT clear HOST-level evidence
+ * (_hostFailures/_hostBlacklistUntil). The runtime-heal proxy avenue calls this
+ * every round to forgive transient net::ERR_ABORTED blips per proxy — but a
+ * host whose ports keep failing tunnel-class errors (24 × 20.33.10.79 in the
+ * live logs) is NOT transient, and wiping it would re-open the same death loop
+ * the host blacklist just closed. Host evidence expires on its own timer
+ * (PROXY_HOST_BLACKLIST_MS) and via a real proxy-list refresh (start()).
  */
 function clearProxyBlacklist(): void {
   const n = _proxyBlacklistUntil.size;
   _proxyBlacklistUntil.clear();
   _proxyFailures.clear();
-  log(`[IP] Proxy blacklist cleared (${n} entries removed) — all proxies eligible again`, 'INFO', 'ip-rotator');
+  const hosts = Array.from(_hostBlacklistUntil.keys());
+  log(`[IP] Proxy blacklist cleared (${n} entries removed) — all proxies eligible again${hosts.length ? ' (host-level blacklists stay: ' + hosts.join(', ') + ')' : ''}`, 'INFO', 'ip-rotator');
 }
 
 /**
@@ -932,6 +1008,14 @@ function getStatus(): Record<string, any> {
     blacklistedProxies: _proxyUrls.filter(p => _isProxyBlacklisted(p)),
     proxyFailureCounts: Object.fromEntries(
       Array.from(_proxyFailures.entries()).map(([p, ts]) => [p, ts.length])
+    ),
+    // 2027-01-01: host-level failure surface (dashboard).
+    distinctProxyHosts: Array.from(_distinctProxyHosts()),
+    blacklistedHosts: Array.from(_hostBlacklistUntil.keys())
+      .filter(h => (_hostBlacklistUntil.get(h) || 0) > Date.now()),
+    hostBlacklistedUntil: Object.fromEntries(_hostBlacklistUntil),
+    hostFailureCounts: Object.fromEntries(
+      Array.from(_hostFailures.entries()).map(([h, ts]) => [h, ts.length])
     ),
   };
 }
