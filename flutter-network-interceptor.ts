@@ -9,10 +9,12 @@ class FlutterNetworkInterceptor {
   capturedRequests: any;
   apiEndpoints: any;
   status: any;
+  private _setupPages: WeakSet<object>;
 
   constructor() {
     this.capturedRequests = [];
     this.apiEndpoints = new Set();
+    this._setupPages = new WeakSet();
   }
 
   async setupInterception(page: any) {
@@ -20,7 +22,10 @@ class FlutterNetworkInterceptor {
       log('Network interceptor skipped: page does not support route()', 'WARN', 'network');
       return;
     }
-    await page.route('**/*', (route: any) => {
+    if (this._setupPages.has(page)) return;
+    this._setupPages.add(page);
+    try {
+      await page.route('**/*', (route: any) => {
       const request = route.request();
       const url = request.url();
       if (url.includes(CONFIG.APP_URL) && (url.includes('/api/') || url.includes('graphql'))) {
@@ -34,7 +39,11 @@ class FlutterNetworkInterceptor {
         }
       }
       route.continue();
-    });
+      });
+    } catch (e) {
+      this._setupPages.delete(page);
+      throw e;
+    }
     page.on('response', (response: any) => {
       if (response.url().includes('/complete') && response.status() === 200) { log('✅ Module completion API call succeeded!', 'INFO', 'network'); }
     });
