@@ -571,7 +571,17 @@ function applySimpleDiff(original: string, diffText: string): string | null {
 // ─── Helpers ───────────────────────────────────────────────────────────────
 
 function isFileAllowed(relativeFilePath: string): boolean {
-  return ALLOWED_PREFIXES.some(prefix => relativeFilePath.startsWith(prefix));
+  // 2027-01-01: ROOT-FILE support, mirroring the tribunal's _isPatchableFile.
+  // The live logs had a valid fix for `selectors.ts` (a real repository-root
+  // file) rejected at the tribunal prefix gate; if it HAD passed there, this
+  // overlay gate would have blocked the actual write — the two allowlists must
+  // accept the same language. Root-level files (single path segment, not a
+  // dotfile, source/config extension) are now overlayable. The overlay write
+  // path already resolves inside PROJECT_ROOT and rejects traversal, so this
+  // adds no new filesystem reach.
+  const isRootFile = !relativeFilePath.includes('/') && !relativeFilePath.startsWith('.')
+    && /\.(ts|tsx|js|jsx|mjs|cjs|json|ya?ml|sh)$/i.test(relativeFilePath);
+  return isRootFile || ALLOWED_PREFIXES.some(prefix => relativeFilePath.startsWith(prefix));
 }
 
 // ─── Status ─────────────────────────────────────────────────────────────────
