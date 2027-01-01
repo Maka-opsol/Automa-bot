@@ -2,6 +2,7 @@
 
 let _deps: Record<string, any> = {};
 function _injectDependencies(deps: Record<string, any>) { _deps = deps; }
+let _lastRenderDiagnostic = '';
 const getCONFIG: any = new Proxy({}, { get: (_, prop) => _deps.config?.[prop] });
 const log = (...args: any[]) => _deps.logger?.log?.(...args) ?? console.log(...args);
 const logError = (...args: any[]) => _deps.logger?.logError?.(...args) ?? console.error(...args);
@@ -10,14 +11,35 @@ const logError = (...args: any[]) => _deps.logger?.logError?.(...args) ?? consol
 class FlutterEngineInspector {
   async getRenderObjects(page: any) { 
     try {
-      const objects = await page.evaluate(() => {
+      const result = await page.evaluate(() => {
         const engine = window.flutter?.web?.engine || window._flutter?.engine || window.flutterEngine;
-        if (!engine) return null;
-        const semantics = engine.semantics;
-        if (semantics && semantics._semantics) { return JSON.stringify(semantics._semantics); }
-        return null;
+        const semantics = engine?.semantics;
+        const semanticsJson = semantics && semantics._semantics ? JSON.stringify(semantics._semantics) : null;
+        return {
+          semanticsJson,
+          diagnostics: {
+            enginePresent: !!engine,
+            semanticsPresent: !!(semantics && semantics._semantics),
+            canvasCount: document.querySelectorAll('canvas').length,
+            scriptCount: document.scripts.length,
+            readyState: document.readyState,
+            bodyTextLen: document.body?.innerText?.length || 0
+          }
+        };
       });
-      if (objects) { log('🔧 Flutter Engine Inspector extracted semantics.', 'INFO', 'inspector'); return JSON.parse(objects); }
+      if (result?.semanticsJson) {
+        _lastRenderDiagnostic = '';
+        log('🔧 Flutter Engine Inspector extracted semantics.', 'INFO', 'inspector');
+        return JSON.parse(result.semanticsJson);
+      }
+      if (result?.diagnostics) {
+        const d = result.diagnostics;
+        const key = [d.enginePresent, d.semanticsPresent, d.canvasCount, d.scriptCount, d.readyState, d.bodyTextLen > 0].join(':');
+        if (key !== _lastRenderDiagnostic) {
+          _lastRenderDiagnostic = key;
+          log(`Flutter render diagnostic: engine=${d.enginePresent} semantics=${d.semanticsPresent} canvases=${d.canvasCount} scripts=${d.scriptCount} ready=${d.readyState} bodyTextLen=${d.bodyTextLen}`, 'DEBUG', 'inspector');
+        }
+      }
       return null;
     } catch (e: any) { logError('Engine inspector failed', e); return null; }
   }
