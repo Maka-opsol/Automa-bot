@@ -106,7 +106,16 @@ class FlutterStabilityWaiter {
           }
 
           // Signal 2: DOM interactive element count
-          const domCount = document.querySelectorAll('button, [role="button"], input, a[href], [tabindex]').length;
+          const domCount = Array.from(document.querySelectorAll('button, [role="button"], input, a[href], [tabindex]')).filter((el: any) => {
+            const style = window.getComputedStyle(el);
+            const rect = el.getBoundingClientRect();
+            return style.display !== 'none'
+              && style.visibility !== 'hidden'
+              && style.visibility !== 'collapse'
+              && Number(style.opacity) > 0
+              && rect.width > 0
+              && rect.height > 0;
+          }).length;
 
           // Signal 3: Layout stability — body height
           const bodyHeight = document.body?.offsetHeight ?? 0;
