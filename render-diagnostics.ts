@@ -169,5 +169,9 @@ export function attachRenderDiagnostics(page: any, workerId: number, log: any): 
         emitWarn(`pageerror type=${type}${hints.length ? ' hints=' + hints.join(',') : ''}`);
       } catch {}
     });
+    // Fixed labels only, with the existing shared summary cap.
+    try { page.on('domcontentloaded', () => emitSummary('lifecycle=domcontentloaded')); } catch {}
+    try { page.on('load', () => emitSummary('lifecycle=load')); } catch {}
+    try { page.on('crash', () => emitSummary('lifecycle=renderer-crash')); } catch {}
   } catch {}
 }
