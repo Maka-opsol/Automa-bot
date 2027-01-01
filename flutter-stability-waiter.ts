@@ -175,12 +175,11 @@ class FlutterStabilityWaiter {
       return false; // blank — keep polling until real content appears
     }
 
-    // Require 3 of 4 signals (semantics, DOM, layout, network) to agree.
-    // This makes network a soft gate — stability can be declared even if
-    // background polling keeps networkIdle=false, as long as 3 structural
-    // signals are stable.
-    const allSignals = [semanticsOk, domOk, layoutOk, netOk].filter(Boolean).length;
-    return allSignals >= 3;
+    // Network is advisory only: resource timing cannot reliably prove idle
+    // (especially for long-lived Flutter connections), so it must not replace
+    // any of the three structural confirmations.
+    void netOk;
+    return semanticsOk && domOk && layoutOk;
   }
 
   /**
