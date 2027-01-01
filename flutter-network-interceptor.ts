@@ -25,7 +25,8 @@ class FlutterNetworkInterceptor {
     if (this._setupPages.has(page)) return;
     this._setupPages.add(page);
     try {
-      await page.route('**/*', (route: any) => {
+      await page.route('**/*', async (route: any) => {
+        try {
       const request = route.request();
       const url = request.url();
       if (url.includes(CONFIG.APP_URL) && (url.includes('/api/') || url.includes('graphql'))) {
@@ -38,7 +39,12 @@ class FlutterNetworkInterceptor {
           log(`📡 Intercepted API call: ${url}`, 'DEBUG', 'network');
         }
       }
-      route.continue();
+        } catch (_instrumentationError) { /* instrumentation must not block the request */ }
+        try {
+          await route.continue();
+        } catch (_continueError) {
+          try { await route.abort(); } catch (_abortError) { /* browser already settled */ }
+        }
       });
     } catch (e) {
       this._setupPages.delete(page);
