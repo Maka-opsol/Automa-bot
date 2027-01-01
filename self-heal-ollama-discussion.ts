@@ -92,7 +92,7 @@ interface Verdict {
 // Resolve the 3 Ollama call targets: 3 separate endpoints/models if env-configured,
 // else 3 framings on the single endpoint/model.
 function _resolveTargets(): Array<{ baseUrl: string; model: string; tag: string; temperature: number; system: string }> {
-  const baseDefault = process.env.OLLAMA_BASE_URL || 'http://localhost:11434';
+  const baseDefault = process.env.OLLAMA_BASE_URL || 'http://127.0.0.1:11434';
   const modelDefault = process.env.OLLAMA_MODEL || 'qwen2.5vl:7b';
   const endpoints = [process.env.OLLAMA_BASE_URL_1, process.env.OLLAMA_BASE_URL_2, process.env.OLLAMA_BASE_URL_3];
   const models = [process.env.OLLAMA_MODEL_1, process.env.OLLAMA_MODEL_2, process.env.OLLAMA_MODEL_3];
@@ -128,6 +128,30 @@ function _buildPrompt(ctx: any): string {
   if (ctx.workerStates && ctx.workerStates.length) {
     lines.push('Workers: ' + ctx.workerStates.map((w: any) => '#' + w.id + '=' + w.status + '(\u2705' + (w.completed || 0) + '/\u274c' + (w.errors || 0) + ')').join(' '));
   }
+  // 2027-01-01: MEASURED RUNTIME FACTS. In the live logs the discussion's
+  // winning verdict was "Ollama not running — restart the Ollama worker" while
+  // Ollama (llava:7b) was literally answering the discussion prompt — the
+  // models had no facts and hallucinated the most common cause. Inject the
+  // facts we can measure cheaply so the diagnosis starts from evidence: Ollama
+  // reachability, the proxy-pool/host state, and the latest network error.
+  try {
+    const facts: string[] = [];
+    try {
+      const { ensureOllamaRunning } = require('./providers-ollama');
+      facts.push('Ollama service: ' + (ensureOllamaRunning() ? 'REACHABLE (this discussion is running through it)' : 'not reachable'));
+    } catch { /* optional */ }
+    try {
+      const ipRot = require('./network-ip-rotator');
+      const st = ipRot.getStatus?.();
+      if (st) {
+        facts.push('Proxy pool: ' + st.proxyCount + ' entries across ' + (st.distinctProxyHosts || []).length + ' distinct host(s)'
+          + (st.blacklistedHosts && st.blacklistedHosts.length ? '; blacklisted hosts: ' + st.blacklistedHosts.join(', ') : '')
+          + (st.proxyDisabled ? '; PROXY BYPASSED — workers go direct' : '')
+          + (st.latestNetworkError ? '; latest network error: ' + st.latestNetworkError.errorType + ' via ' + (st.latestNetworkError.proxy || 'direct') : ''));
+      }
+    } catch { /* optional */ }
+    if (facts.length) lines.push('MEASURED FACTS (do not contradict these): ' + facts.join(' | '));
+  } catch { /* facts are best-effort */ }
   if (ctx.recentErrors && ctx.recentErrors.length) {
     lines.push('Recent errors:');
     ctx.recentErrors.slice(-12).forEach((e: string) => lines.push('  - ' + e));
