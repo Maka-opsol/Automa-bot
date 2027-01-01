@@ -1418,7 +1418,7 @@ async function performSelfHeal(options?: SelfHealOptions) {
   // Fix: When in cooldown, return `true` (not `false`). This tells the cycle
   // manager "don't stop — we're just waiting for cooldown to expire." The
   // bot will continue cycling and retry self-heal after cooldown ends.
-  if (!checkSelfHealSafety()) {
+  if (!checkSelfHealSafety(options)) {
     log('Self-heal in cooldown or daily limit reached — NOT a failure. Bot should continue cycling. Will retry after cooldown/limit expires.', 'INFO', 'self-heal');
     return true; // NOT false — cooldown is not a failure
   }
@@ -2358,9 +2358,23 @@ let _patchesAppliedToday = 0;
 let _lastPatchDay = new Date().toDateString();
 let _lastFailureTime = 0;
 
-function checkSelfHealSafety() { 
+function checkSelfHealSafety(options?: SelfHealOptions) { 
   // EXECUTIVE PRIVILEGES: bypass all safety limits — the operator has taken responsibility.
   if (isExecutiveMode()) return true;
+  // 2027-01-01: RUSH MODE (unrestricted) bypasses the cooldown + daily-limit
+  // gates. The cooldown gate `return true` ("cooldown is not a failure") made
+  // performSelfHeal report SUCCESS while doing NOTHING — in the live logs the
+  // login-stagnation heal failed at 09:37:39, set the 30-min cooldown, and the
+  // very first Rush Mode patch 60s later hit the cooldown, returned true, was
+  // counted as an applied patch, and logged "🚨 RUSH MODE heal result: SUCCESS"
+  // with zero patches actually generated or pushed. Rush Mode IS an authorized
+  // heal storm ("user-authorized: the bot has to do things that to the
+  // uninitiated mind would be deemed as risky") — the breaker is already
+  // bypassed for it; the cooldown/daily gates must not silently no-op it too.
+  if (options?.unrestricted) {
+    log('Rush Mode (unrestricted) heal: bypassing cooldown + daily-limit gates (authorized heal storm)', 'WARN', 'self-heal');
+    return true;
+  }
   const today = new Date().toDateString();
   if (today !== _lastPatchDay) {
     _patchesAppliedToday = 0;
