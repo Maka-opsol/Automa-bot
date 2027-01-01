@@ -23,6 +23,20 @@ return 'unknown';
 }
 try {
 try{page.on('requestfailed',(req:any)=>{try{if(failures++<3){const e=req.failure()?.errorText;emit(`request-failed reset=${e==='net::ERR_CONNECTION_RESET'} timeout=${e==='net::ERR_CONNECTION_TIMED_OUT'} abort=${e==='net::ERR_ABORTED'} dns=${e==='net::ERR_NAME_NOT_RESOLVED'}`)}}catch{}})}catch{}
+// Reserve separate bounded failure signals for the app document and Flutter bundles.
+let relevantFailures=0;
+try{page.on('requestfailed',(req:any)=>{try{
+if(relevantFailures>=4)return;
+const app=new URL(appUrl);
+const resource=new URL(req.url());
+if(!['http:','https:'].includes(app.protocol)||resource.origin!==app.origin)return;
+const kind=req.resourceType()==='document'&&req.frame()===page.mainFrame()?'document'
+  :/\/(?:main\.dart\.js|flutter_bootstrap\.js|canvaskit\.(?:js|wasm))$/.test(resource.pathname)?'flutter-bundle':null;
+if(!kind)return;
+relevantFailures++;
+const e=req.failure()?.errorText;
+emit(`relevant-request-failed kind=${kind} reset=${e==='net::ERR_CONNECTION_RESET'} timeout=${e==='net::ERR_CONNECTION_TIMED_OUT'} abort=${e==='net::ERR_ABORTED'} dns=${e==='net::ERR_NAME_NOT_RESOLVED'}`);
+}catch{}})}catch{}
 page.on('pageerror', (error: any) => {
 try {
 if(errors>=4)return;
