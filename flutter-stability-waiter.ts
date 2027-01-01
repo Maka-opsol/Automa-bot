@@ -104,8 +104,8 @@ class FlutterStabilityWaiter {
     const diagnostic = latestSnapshot === null
       ? (captureFailureCount > 0 ? 'snapshot-capture-failed' : 'no-snapshot')
       : (latestSnapshot.domCount === 0 && latestSnapshot.semanticsCount === 0 ? 'blank-render-signals' : 'structural-instability');
-    log(`Stability timeout diagnostic: timeoutMs=${timeout} elapsedMs=${Date.now() - waitStartedAt} reason=${diagnostic} captureFailures=${captureFailureCount} blankSnapshots=${blankSnapshotCount} semantics=${latestSnapshot?.semanticsCount ?? 'none'} dom=${latestSnapshot?.domCount ?? 'none'} height=${latestSnapshot?.bodyHeight ?? 'none'}`, 'WARN', 'stability');
-    log('Stability wait timed out; returning false to caller. [waiter_rev=timeout-false-v2]', 'WARN', 'stability');
+    log(`Stability timeout diagnostic: timeoutMs=${timeout} elapsedMs=${Date.now() - waitStartedAt} reason=${diagnostic} captureFailures=${captureFailureCount} blankSnapshots=${blankSnapshotCount} semantics=${latestSnapshot?.semanticsCount ?? 'none'} dom=${latestSnapshot?.domCount ?? 'none'} height=${latestSnapshot?.bodyHeight ?? 'none'} [waiter_rev=timeout-false-v3]`, 'WARN', 'stability');
+    log('Stability wait timed out; returning false to caller.', 'WARN', 'stability');
     return false;
   }
 
