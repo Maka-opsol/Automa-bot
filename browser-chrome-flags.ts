@@ -97,13 +97,11 @@ function getChromeFlags(options: any = {}) {
   const flags: string[] = [];
   const warnings: string[] = [];
   const isRenderFree = _isRenderFreePlan();
-  // Risky Flutter/CanvasKit experiment: strictly opt in with value "1". When unset
-  // or any other value, new behavior below is inert and output must match the
-  // captured baseline on every platform. The legacy non-Render --disable-gpu
-  // filter below is pre-existing baseline behavior, not part of this opt-in.
-  // Opt-in can change WebGL/GPU behavior and raise memory use; use only for a
-  // controlled canary. It does not alter FLAG_GROUPS.required or their flags.
-  const flutterSwiftShaderExperiment = process.env.AUTOMA_FLUTTER_SWIFTSHADER_EXPERIMENT === '1';
+  // Render-only default experiment for blank Flutter screens. Set this option
+  // to 0 or false to restore the prior Render behavior; 1 enables it elsewhere.
+  // Software WebGL may use more memory; required launch flags stay unchanged.
+  const shaderSetting = process.env.AUTOMA_FLUTTER_SWIFTSHADER_EXPERIMENT;
+  const flutterSwiftShaderExperiment = shaderSetting === '1' || (isRenderFree && (shaderSetting === undefined || shaderSetting === ''));
   const allowDeprecated = isRenderFree ? false : (options.allowDeprecated === true);
   const dedupEnvFlags = options.dedupEnvFlags !== false;
 
