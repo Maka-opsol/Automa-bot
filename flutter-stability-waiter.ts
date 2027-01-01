@@ -105,6 +105,32 @@ class FlutterStabilityWaiter {
       ? (captureFailureCount > 0 ? 'snapshot-capture-failed' : 'no-snapshot')
       : (latestSnapshot.domCount === 0 && latestSnapshot.semanticsCount === 0 ? 'blank-render-signals' : 'structural-instability');
     log(`Stability timeout diagnostic: timeoutMs=${timeout} elapsedMs=${Date.now() - waitStartedAt} reason=${diagnostic} captureFailures=${captureFailureCount} blankSnapshots=${blankSnapshotCount} semantics=${latestSnapshot?.semanticsCount ?? 'none'} dom=${latestSnapshot?.domCount ?? 'none'} height=${latestSnapshot?.bodyHeight ?? 'none'} [waiter_rev=timeout-false-v3]`, 'WARN', 'stability');
+
+    // Capture bounded, privacy-safe page context for blank Flutter render triage.
+    try {
+      const pageContext = await Promise.race([
+        page.evaluate(() => {
+          let origin = 'unavailable';
+          try { origin = new URL(location.href).origin; } catch (_e) {}
+          return {
+            origin,
+            readyState: document.readyState,
+            bodyTextLen: (document.body?.innerText || '').length,
+            flutterView: !!document.querySelector('flutter-view'),
+            glassPane: !!document.querySelector('flt-glass-pane'),
+          };
+        }),
+        sleep(Math.min(this.EVAL_TIMEOUT_MS, 1000)).then(() => null),
+      ]);
+      if (pageContext) {
+        log(`Stability page context: origin=${pageContext.origin} readyState=${pageContext.readyState} bodyTextLen=${pageContext.bodyTextLen} flutterView=${pageContext.flutterView} glassPane=${pageContext.glassPane}`, 'WARN', 'stability');
+      } else {
+        log('Stability page context unavailable within diagnostic timeout.', 'DEBUG', 'stability');
+      }
+    } catch (_diagnosticError) {
+      log('Stability page context capture failed; preserving timeout result.', 'DEBUG', 'stability');
+    }
+
     log('Stability wait timed out; returning false to caller.', 'WARN', 'stability');
     return false;
   }
