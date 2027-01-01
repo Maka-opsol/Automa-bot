@@ -57,7 +57,10 @@ class FlutterStabilityWaiter {
       while (Date.now() < deadline) {
         const snapshot = await this._captureSnapshot(page);
         if (snapshot === null) {
-          // Page evaluate failed (navigating, crashed, etc.) — wait and retry
+          // A failed capture breaks the consecutive stability evidence.
+          // Require fresh snapshots after navigation, timeout, or a crash.
+          previous = null;
+          stableRun = 0;
           await sleep(this._adaptivePoll(stableRun));
           continue;
         }
