@@ -52,6 +52,9 @@ class FlutterStabilityWaiter {
     const deadline = Date.now() + timeout;
     let previous: StabilitySnapshot | null = null;
     let stableRun = 0;
+    let latestSnapshot: StabilitySnapshot | null = null;
+    let captureFailureCount = 0;
+    let blankSnapshotCount = 0;
 
     try {
       while (Date.now() < deadline) {
@@ -59,6 +62,8 @@ class FlutterStabilityWaiter {
         if (remainingMs <= 0) break;
         const snapshot = await this._captureSnapshot(page, remainingMs);
         if (snapshot === null) {
+          captureFailureCount++;
+          latestSnapshot = null;
           // A failed capture breaks the consecutive stability evidence.
           // Require fresh snapshots after navigation, timeout, or a crash.
           previous = null;
@@ -72,6 +77,8 @@ class FlutterStabilityWaiter {
         // A snapshot that completes at or after the deadline is not evidence
         // that the page stabilized within the caller's requested budget.
         if (Date.now() >= deadline) break;
+        latestSnapshot = snapshot;
+        if (snapshot.domCount === 0 && snapshot.semanticsCount === 0) blankSnapshotCount++;
         const isStable = previous !== null && this._isStable(previous, snapshot);
 
         if (isStable) {
@@ -93,6 +100,10 @@ class FlutterStabilityWaiter {
       logError('Stability wait errored', e);
     }
 
+    const diagnostic = latestSnapshot === null
+      ? (captureFailureCount > 0 ? 'snapshot-capture-failed' : 'no-snapshot')
+      : (latestSnapshot.domCount === 0 && latestSnapshot.semanticsCount === 0 ? 'blank-render-signals' : 'structural-instability');
+    log(`Stability timeout diagnostic: reason=${diagnostic} captureFailures=${captureFailureCount} blankSnapshots=${blankSnapshotCount} semantics=${latestSnapshot?.semanticsCount ?? 'none'} dom=${latestSnapshot?.domCount ?? 'none'} height=${latestSnapshot?.bodyHeight ?? 'none'}`, 'WARN', 'stability');
     log('Stability wait timed out, proceeding anyway.', 'WARN', 'stability');
     return false;
   }
