@@ -173,5 +173,27 @@ export function attachRenderDiagnostics(page: any, workerId: number, log: any): 
     try { page.on('domcontentloaded', () => emitSummary('lifecycle=domcontentloaded')); } catch {}
     try { page.on('load', () => emitSummary('lifecycle=load')); } catch {}
     try { page.on('crash', () => emitSummary('lifecycle=renderer-crash')); } catch {}
+    // Only coarse request timing for the main document and Flutter scripts.
+    const started = new WeakMap<object, { at: number; label: string }>();
+    try { page.on('request', (request: any) => {
+      try {
+        const type = request.resourceType();
+        const label = type === 'document' && request.frame() === page.mainFrame() ? 'document'
+          : kind(request.url(), type) === 'flutter-script' ? 'flutter-script' : null;
+        if (label) started.set(request, { at: Date.now(), label });
+      } catch {}
+    }); } catch {}
+    const timing = (request: any, outcome: string) => {
+      try {
+        const record = started.get(request);
+        if (!record) return;
+        started.delete(request);
+        const elapsed = Math.max(0, Date.now() - record.at);
+        const bucket = elapsed < 250 ? 'lt250ms' : elapsed < 1000 ? '250-999ms' : elapsed < 4000 ? '1-3s' : 'ge4s';
+        emitSummary(`request-timing kind=${record.label} outcome=${outcome} elapsed=${bucket}`);
+      } catch {}
+    };
+    try { page.on('requestfinished', (request: any) => timing(request, 'finished')); } catch {}
+    try { page.on('requestfailed', (request: any) => timing(request, 'failed')); } catch {}
   } catch {}
 }
