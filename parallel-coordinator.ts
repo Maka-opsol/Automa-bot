@@ -536,10 +536,36 @@ class ParallelCoordinator {
     const log = getLog();
     log(`[PARALLEL] Creating worker ${id} (context + page)...`, 'INFO', 'parallel');
 
-    const context = await this.browser.newContext({
+    const contextOptions: any = {
       viewport: { width: 1280, height: 800 },
       userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-    });
+    };
+    // 2027-01-01: apply the CURRENT proxy (or direct) to every worker context.
+    // browser.ts launches Chromium in per-context proxy mode, but this
+    // raw newContext() call passed NO proxy — so every worker context was
+    // pinned to whatever network path it happened to get at creation, and
+    // later ip-rotator rotations never reached it. In the live logs all 3
+    // workers retried through the same dead host (20.33.10.79) for 25+ minutes
+    // after `logging_in` while the rotator cycled pointlessly. Mirrors
+    // browser.ts setupContext: read getCurrentProxy(), honor __proxyDisabled.
+    try {
+      const ipRot = require('./network-ip-rotator');
+      const _disabled = !!(globalThis as any).__proxyDisabled;
+      const _cur = ipRot.getCurrentProxy?.();
+      if (!_disabled && _cur) {
+        const proxyUrl = new URL(_cur);
+        const proxyConfig: any = { server: `${proxyUrl.protocol}//${proxyUrl.hostname}:${proxyUrl.port}` };
+        if (proxyUrl.username) proxyConfig.username = decodeURIComponent(proxyUrl.username);
+        if (proxyUrl.password) proxyConfig.password = decodeURIComponent(proxyUrl.password);
+        contextOptions.proxy = proxyConfig;
+        log(`[PARALLEL] Worker ${id} context proxy: ${proxyConfig.server}`, 'INFO', 'parallel');
+      } else {
+        log(`[PARALLEL] Worker ${id} context proxy: none — ${_disabled ? 'proxy disabled (direct after escalation)' : 'no proxy active'} (direct)`, 'INFO', 'parallel');
+      }
+    } catch (e: any) {
+      log(`[PARALLEL] Worker ${id} proxy attach skipped (${e?.message || e}) — direct`, 'WARN', 'parallel');
+    }
+    const context = await this.browser.newContext(contextOptions);
 
     const page = await context.newPage();
     // Apply the same fingerprint / pdf.js-mitigation init script the singleton page
@@ -730,8 +756,20 @@ class ParallelCoordinator {
           // closed-context error + recreate the worker's browser/context BEFORE the
           // backoff so the next retry has a live page. This is the root-cause fix.
           const _lastLoginErr = String((worker as any).lastLoginError || '');
-          if (/Target page, context or browser has been closed|Target closed|Browser has been closed|context was not found/i.test(_lastLoginErr)) {
-            log(`[WORKER-${id}] Login failed with closed browser/context ("${_lastLoginErr.slice(0, 120)}") — recreating worker before retry (root-cause fix for the 83-failure death-loop)`, 'WARN', 'parallel');
+          // 2027-01-01: tunnel/network-class login failures ALSO require a worker
+          // recreate. A worker context is pinned to the network path it was created
+          // with (now fixed: _createWorker attaches the CURRENT proxy), but an
+          // EXISTING context keeps its dead proxy forever — the closed-context fix
+          // below only caught "Target closed" errors, so a live-but-proxy-dead
+          // context retried ERR_TUNNEL_CONNECTION_FAILED every 30s with no recovery
+          // path for 25+ minutes (live logs 09:12–09:38: every worker
+          // `logging_in`, 0 modules, proxy host 20.33.10.79 dead on every port).
+          // Recreating the worker re-runs _createWorker → fresh context with the
+          // rotated/direct path from the (host-aware) ip-rotator.
+          const _ctxDead = /Target page, context or browser has been closed|Target closed|Browser has been closed|context was not found/i.test(_lastLoginErr);
+          const _netDead = /ERR_TUNNEL_CONNECTION_FAILED|ERR_CONNECTION_RESET|ERR_CONNECTION_TIMED_OUT|ERR_TIMED_OUT|ERR_PROXY_CONNECTION_FAILED|ERR_EMPTY_RESPONSE|chrome-error/i.test(_lastLoginErr);
+          if (_ctxDead || (_netDead && _globalLoginFailures >= 3)) {
+            log(`[WORKER-${id}] Login failed with ${_ctxDead ? 'closed browser/context' : 'network/proxy failure'} ("${_lastLoginErr.slice(0, 120)}") — recreating worker so the fresh context picks up the rotated/direct network path (root-cause fix for the 25-min tunnel death-loop)`, 'WARN', 'parallel');
             try {
               try { await worker.context?.close?.().catch(() => {}); } catch {}
               this.workers.delete(id);
