@@ -51,6 +51,12 @@ class FlutterNetworkInterceptor {
       throw e;
     }
     page.on('response', (response: any) => {
+      try {
+        const request = response.request?.();
+        if (response.url().includes(CONFIG.APP_URL) && typeof request?.isNavigationRequest === 'function' && request.isNavigationRequest()) {
+          log(`App document response: status=${response.status()}`, 'INFO', 'network');
+        }
+      } catch (_diagnosticError) { /* response diagnostics must not affect page handling */ }
       if (response.url().includes('/complete') && response.status() === 200) { log('✅ Module completion API call succeeded!', 'INFO', 'network'); }
     });
     log('🌐 Network interceptor active.', 'INFO', 'network');
