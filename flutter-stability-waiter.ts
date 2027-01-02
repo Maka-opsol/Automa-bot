@@ -5,6 +5,7 @@ const { summarizeCanvases } = require('./canvas-probe');
 const { summarizeConsoleEvents } = require('./console-probe');
 
 let _deps: Record<string, any> = {};
+let waiterRevisionLogged = false;
 function _injectDependencies(deps: Record<string, any>) { _deps = deps; }
 const getCONFIG: any = new Proxy({}, { get: (_, prop) => _deps.config?.[prop] });
 const log = (...args: any[]) => _deps.logger?.log?.(...args) ?? console.log(...args);
@@ -52,6 +53,10 @@ class FlutterStabilityWaiter {
     const timeout = timeoutMs ?? getCONFIG.FLUTTER_STABILITY_TIMEOUT_MS ?? defaultTimeout;
     const waitStartedAt = Date.now();
 
+    if (!waiterRevisionLogged) {
+      waiterRevisionLogged = true;
+      log('Flutter stability waiter active [waiter_rev=timeout-false-v5]', 'INFO', 'stability');
+    }
     log('Waiting for Flutter UI to stabilize (multi-signal)...', 'DEBUG', 'stability');
     const deadline = Date.now() + timeout;
     let previous: StabilitySnapshot | null = null;
@@ -136,7 +141,7 @@ class FlutterStabilityWaiter {
     const diagnostic = latestSnapshot === null
       ? (captureFailureCount > 0 ? 'snapshot-capture-failed' : 'no-snapshot')
       : (latestSnapshot.domCount === 0 && latestSnapshot.semanticsCount === 0 ? 'blank-render-signals' : 'structural-instability');
-    log(`Stability timeout diagnostic: timeoutMs=${timeout} elapsedMs=${Date.now() - waitStartedAt} reason=${diagnostic} captureFailures=${captureFailureCount} blankSnapshots=${blankSnapshotCount} semantics=${latestSnapshot?.semanticsCount ?? 'none'} dom=${latestSnapshot?.domCount ?? 'none'} height=${latestSnapshot?.bodyHeight ?? 'none'} [waiter_rev=timeout-false-v4]`, 'WARN', 'stability');
+    log(`Stability timeout diagnostic: timeoutMs=${timeout} elapsedMs=${Date.now() - waitStartedAt} reason=${diagnostic} captureFailures=${captureFailureCount} blankSnapshots=${blankSnapshotCount} semantics=${latestSnapshot?.semanticsCount ?? 'none'} dom=${latestSnapshot?.domCount ?? 'none'} height=${latestSnapshot?.bodyHeight ?? 'none'} [waiter_rev=timeout-false-v5]`, 'WARN', 'stability');
 
     // Capture bounded, privacy-safe page context for blank Flutter render triage.
     try {
@@ -190,7 +195,7 @@ class FlutterStabilityWaiter {
       if (pageContext) {
         const documentSummary = summarizeDocument(pageContext);
         const canvasSummary = summarizeCanvases(pageContext.canvasSamples);
-        log(`Stability page context: urlKind=${pageContext.urlKind} readyState=${pageContext.readyState} scriptTags=${pageContext.scriptTagCount} flutterMarkedScripts=${pageContext.flutterMarkedScriptCount} bodyTextLen=${pageContext.bodyTextLen} flutterView=${pageContext.flutterView} glassPane=${pageContext.glassPane} waiter_rev=timeout-false-v4`, 'WARN', 'stability');
+        log(`Stability page context: urlKind=${pageContext.urlKind} readyState=${pageContext.readyState} scriptTags=${pageContext.scriptTagCount} flutterMarkedScripts=${pageContext.flutterMarkedScriptCount} bodyTextLen=${pageContext.bodyTextLen} flutterView=${pageContext.flutterView} glassPane=${pageContext.glassPane} waiter_rev=timeout-false-v5`, 'WARN', 'stability');
         log(`Stability document summary: readyState=${documentSummary.readyState} bodyText=${documentSummary.bodyTextBucket} flutterView=${documentSummary.flutterView} glassPane=${documentSummary.glassPane} canvases=${documentSummary.canvasCount} height=${documentSummary.heightBucket} visible=${documentSummary.visible}`, 'WARN', 'stability');
         log(`Stability canvas summary: count=${canvasSummary.count} visible=${canvasSummary.visible} sized=${canvasSummary.sized} area=${canvasSummary.areaBucket} contextReady=unknown`, 'WARN', 'stability');
       } else {
