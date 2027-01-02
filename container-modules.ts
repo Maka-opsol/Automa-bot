@@ -118,6 +118,27 @@ function createContainer(): DIContainerType {
   });
 
   // ═══════════════════════════════════════════════════════════
+  // DIAGNOSTICS HUB (2027-01-02) — the observability module
+  // ═══════════════════════════════════════════════════════════
+  // Sole purpose: diagnostics. Captures EVERY event (log tap on logger.ts),
+  // the EXACT failing UI chip (element registry fed by the action executor +
+  // pixel-fallback), and EVERY unrendered pixel (PNG render analysis on every
+  // screenshot entering the vision pipeline). Tagged 'longevity' so
+  // startSubsystemGroup('longevity') auto-starts it in every entry point
+  // (render-free-plan, hf-spaces, parallel-entry). Non-critical: if it fails,
+  // the bot runs exactly as before.
+  c.register('diagnosticsHub', {
+    factory: (deps: any) => {
+      const mod = require('./diagnostics-hub');
+      mod._injectDependencies(deps);
+      return mod;
+    },
+    deps: ['config', 'logger', 'database'],
+    critical: false,
+    tags: ['longevity', 'diagnostics', 'monitoring'],
+  });
+
+  // ═══════════════════════════════════════════════════════════
   // FOUNDATION UTILITIES (registered early — depended on by browser,
   // providers, and many other modules)
   // v5-fix: moved here from UTILITY section to fix registration-order
