@@ -85,11 +85,16 @@ log(`[PARALLEL-ENTRY] Parallel mode: ${isParallelMode ? `ENABLED (${workerCount}
 // ═══════════════════════════════════════════════════════════════════════
 async function _handleBootstrapFailure(reason: string, iterations: number, awaitHeal: boolean = false): Promise<void> {
   log(`[PARALLEL-ENTRY] Bootstrap failed (reason=${reason}, iter=${iterations}) — firing immediate self-heal (do NOT wait for the 60-min progress stall)`, 'WARN', 'parallel-entry');
+  // DIAGNOSTICS (2027-01-02): attach the full diagnostics report (render state,
+  // failing chips, recent events) to the self-heal context so the tribunal
+  // sees WHAT actually happened instead of guessing. Best-effort.
+  let __diagReport = '';
+  try { __diagReport = '\n\n' + require('./diagnostics-hub').getDiagnosticsReport(); } catch { /* optional */ }
   // Feed the failure context to the self-heal tribunal so the code-patch path
   // has the diagnostic signal.
   try {
     require('./self-heal').pushSelfHealError?.(
-      `bootstrap_failed: reason=${reason}, iterations=${iterations} — the Ollama-only calibration gate (browser→screenshot→action loop) did not reach the assignment page. Diagnose: Ollama down on :11434? vision model not pulled? browser launch failed? target URL blocked? stuck on a login form?`,
+      `bootstrap_failed: reason=${reason}, iterations=${iterations} — the Ollama-only calibration gate (browser→screenshot→action loop) did not reach the assignment page. Diagnose: Ollama down on :11434? vision model not pulled? browser launch failed? target URL blocked? stuck on a login form?${__diagReport}`,
       'parallel-entry',
     );
   } catch { /* self-heal optional */ }
@@ -151,6 +156,20 @@ if (!isParallelMode) {
             },
             uptime: process.uptime() + 's',
           }, null, 2));
+        } else if (req.url === '/diagnostics') {
+          // DIAGNOSTICS (2027-01-02): full observability on the parallel-mode
+          // runtime — every event, failing chips, render/blank-screen state.
+          let body: any;
+          try { body = require('./diagnostics-hub').getDiagnostics(); }
+          catch (e: any) { body = { online: false, error: e?.message || 'unavailable' }; }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify(body, null, 2));
+        } else if (req.url === '/diagnostics/report') {
+          let body: any;
+          try { body = require('./diagnostics-hub').getDiagnosticsReport(); }
+          catch (e: any) { body = 'diagnostics unavailable: ' + (e?.message || 'error'); }
+          res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end(String(body));
         } else if (req.url === '/' || req.url === '/stats') {
           const parallelMod = require('./parallel-coordinator');
           const stats = parallelMod.getStats();
@@ -174,6 +193,13 @@ if (!isParallelMode) {
 
       // Start subsystems (same as render-free-plan.ts)
       const { startSubsystemGroup, startSelfHealV2Subsystems, startResilienceSubsystems, spawnWorkers } = require('./container');
+
+      // DIAGNOSTICS (2027-01-02): start the diagnostics hub FIRST — before any
+      // subsystem — so it captures process signals + the boot self-test and is
+      // live before the first log tap / vision frame flows in. Direct require:
+      // the hub is fully functional standalone (the DI registration in
+      // container-modules 'diagnosticsHub' is optional integration).
+      try { require('./diagnostics-hub').start?.(); } catch (e: any) { log(`Diagnostics hub start failed: ${e.message}`, 'WARN', 'parallel-entry'); }
 
       // Start longevity subsystems
       try { startSubsystemGroup('longevity'); } catch (e: any) { log(`Longevity start failed: ${e.message}`, 'WARN', 'parallel-entry'); }
@@ -276,8 +302,8 @@ if (!isParallelMode) {
       // Before the coordinator spins up N workers (each engaging cloud
       // providers), prove the basic algorithm works: browser → screenshot →
       // Ollama → action → reach the assignment page. Single-cycle mode runs
-      // this; parallel mode skipped it, so a broken bootstrap was only seen an
-      // hour later via the progress stall (if at all). Now: on failure, fire
+      // this; parallel mode skipped it, so a broken bootstrap was only seen
+      // an hour later via the progress stall (if at all). Now: on failure, fire
       // self-heal IMMEDIATELY via _handleBootstrapFailure.
       // ═══════════════════════════════════════════════════════════════════════
       const _logger = container.get('logger');
@@ -347,7 +373,7 @@ if (!isParallelMode) {
 
       // Goal-aware feature inventor — invents NEW features to advance the bot's
       // stated goals (autonomy, throughput, reliability, adaptability, efficiency).
-      // Assesses goal gaps every 6h, generates a feature via the codegen tribunal,
+      // Assess goal gaps every 6h, generates a feature via the codegen tribunal,
       // applies + observes + auto-rolls-back. New 2026-11-29.
       try {
         const inventor = require('./self-heal-feature-inventor');

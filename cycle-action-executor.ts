@@ -726,6 +726,20 @@ async function _executeActionInner(page: any, action: any) {
 
   log(`Executing: ${action.actionType} on state ${action.currentState}`, 'INFO', 'action');
 
+  // DIAGNOSTICS (2027-01-02): record every action attempt with its full payload
+  // so the diagnostics stream knows what the bot did, where it clicked, and why.
+  try {
+    const __diag = require('./diagnostics-hub');
+    if (typeof __diag.record === 'function') {
+      __diag.record('action_attempt', 'action-executor', {
+        actionType: action.actionType,
+        state: action.currentState,
+        targetX: action.targetX, targetY: action.targetY,
+        reasoning: String(action.reasoning || '').slice(0, 300),
+      });
+    }
+  } catch { /* diagnostics must never break actions */ }
+
   // Track total actions stat
   const currentStats = providers.getStats?.() || {};
   providers.updateStats?.({ totalActions: (currentStats.totalActions || 0) + 1 });
@@ -754,13 +768,38 @@ async function _executeActionInner(page: any, action: any) {
   // Dispatch to handler
   const handler = ACTION_HANDLERS[action.actionType];
   if (handler) {
+    // DIAGNOSTICS: duration + outcome of every action (and the exact chip on failure)
+    let __t0 = Date.now();
     try {
       await handler({
         page, action, CONFIG, wm, browser, providersBase, gestures,
         adaptiveEngine, providers, progressTracker, policyEngine, toAbsolute,
       });
+      try {
+        const __diag = require('./diagnostics-hub');
+        __diag.record('action_result', 'action-executor', {
+          actionType: action.actionType, state: action.currentState,
+          ok: true, durationMs: Date.now() - __t0,
+        });
+        if ((action.actionType === 'click' || action.actionType === 'flutter_tap' || action.actionType === 'double_click')
+            && action.targetX != null && action.targetY != null) {
+          __diag.recordElementClick(`${action.actionType}:${action.currentState || 'ui'}`, action.targetX, action.targetY);
+        }
+      } catch { /* ignore */ }
     } catch (e: any) {
       log(`Handler for ${action.actionType} threw: ${e.message}`, 'ERROR', 'action');
+      try {
+        const __diag = require('./diagnostics-hub');
+        __diag.record('action_error', 'action-executor', {
+          actionType: action.actionType, state: action.currentState,
+          error: e, durationMs: Date.now() - __t0,
+        });
+        // The exact chip that failed: click-type actions carry target coords.
+        if ((action.actionType === 'click' || action.actionType === 'flutter_tap' || action.actionType === 'double_click')
+            && action.targetX != null && action.targetY != null) {
+          __diag.recordElementFailure(`${action.actionType}:${action.currentState || 'ui'}`, action.targetX, action.targetY, e, { state: action.currentState });
+        }
+      } catch { /* ignore */ }
     }
   } else {
     log(`Unknown action: ${action.actionType}`, 'WARN', 'action');
