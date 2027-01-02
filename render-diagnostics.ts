@@ -112,7 +112,8 @@ export function attachRenderDiagnostics(page: any, workerId: number, log: any): 
     page.on('requestfailed', (request: any) => {
       try {
         const type = request.resourceType();
-        const label = kind(request.url(), type);
+        const isMainDocument = type === 'document' && request.frame() === page.mainFrame();
+        const label = isMainDocument ? 'document' : kind(request.url(), type);
         if (!label) return;
         emitWarn(`request-failed kind=${label} origin=${origin(request)} reason=${failureGroup(request.failure()?.errorText)}`);
       } catch {}
