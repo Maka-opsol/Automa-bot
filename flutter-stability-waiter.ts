@@ -154,6 +154,9 @@ class FlutterStabilityWaiter {
               : pageUrl.protocol === 'data:' ? 'data'
               : pageUrl.protocol === 'http:' ? 'http'
               : pageUrl.protocol === 'https:' ? 'https'
+              : pageUrl.protocol === 'chrome-error:' ? 'chrome_error'
+              : pageUrl.protocol === 'file:' ? 'file'
+              : pageUrl.protocol === 'blob:' ? 'blob'
               : 'other';
           } catch (_e) {}
           const scriptTagCount = document.scripts.length;
