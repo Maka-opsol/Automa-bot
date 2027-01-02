@@ -136,7 +136,7 @@ class FlutterStabilityWaiter {
     const diagnostic = latestSnapshot === null
       ? (captureFailureCount > 0 ? 'snapshot-capture-failed' : 'no-snapshot')
       : (latestSnapshot.domCount === 0 && latestSnapshot.semanticsCount === 0 ? 'blank-render-signals' : 'structural-instability');
-    log(`Stability timeout diagnostic: timeoutMs=${timeout} elapsedMs=${Date.now() - waitStartedAt} reason=${diagnostic} captureFailures=${captureFailureCount} blankSnapshots=${blankSnapshotCount} semantics=${latestSnapshot?.semanticsCount ?? 'none'} dom=${latestSnapshot?.domCount ?? 'none'} height=${latestSnapshot?.bodyHeight ?? 'none'} [waiter_rev=timeout-false-v3]`, 'WARN', 'stability');
+    log(`Stability timeout diagnostic: timeoutMs=${timeout} elapsedMs=${Date.now() - waitStartedAt} reason=${diagnostic} captureFailures=${captureFailureCount} blankSnapshots=${blankSnapshotCount} semantics=${latestSnapshot?.semanticsCount ?? 'none'} dom=${latestSnapshot?.domCount ?? 'none'} height=${latestSnapshot?.bodyHeight ?? 'none'} [waiter_rev=timeout-false-v4]`, 'WARN', 'stability');
 
     // Capture bounded, privacy-safe page context for blank Flutter render triage.
     try {
@@ -190,7 +190,7 @@ class FlutterStabilityWaiter {
       if (pageContext) {
         const documentSummary = summarizeDocument(pageContext);
         const canvasSummary = summarizeCanvases(pageContext.canvasSamples);
-        log(`Stability page context: urlKind=${pageContext.urlKind} readyState=${pageContext.readyState} scriptTags=${pageContext.scriptTagCount} flutterMarkedScripts=${pageContext.flutterMarkedScriptCount} bodyTextLen=${pageContext.bodyTextLen} flutterView=${pageContext.flutterView} glassPane=${pageContext.glassPane}`, 'WARN', 'stability');
+        log(`Stability page context: urlKind=${pageContext.urlKind} readyState=${pageContext.readyState} scriptTags=${pageContext.scriptTagCount} flutterMarkedScripts=${pageContext.flutterMarkedScriptCount} bodyTextLen=${pageContext.bodyTextLen} flutterView=${pageContext.flutterView} glassPane=${pageContext.glassPane} waiter_rev=timeout-false-v4`, 'WARN', 'stability');
         log(`Stability document summary: readyState=${documentSummary.readyState} bodyText=${documentSummary.bodyTextBucket} flutterView=${documentSummary.flutterView} glassPane=${documentSummary.glassPane} canvases=${documentSummary.canvasCount} height=${documentSummary.heightBucket} visible=${documentSummary.visible}`, 'WARN', 'stability');
         log(`Stability canvas summary: count=${canvasSummary.count} visible=${canvasSummary.visible} sized=${canvasSummary.sized} area=${canvasSummary.areaBucket} contextReady=unknown`, 'WARN', 'stability');
       } else {
