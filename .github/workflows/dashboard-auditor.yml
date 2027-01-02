@@ -1,10 +1,21 @@
 name: Dashboard Auditor
 # Keyless AI advisory for anonymous dashboard patches. The dashboard
-# (actions-auditor.js) dispatches this run with a per-patch nonce + base64-encoded
-# candidate. The run executes three INDEPENDENT Ollama reviews (security /
-# correctness / intent — different prompts + temperatures, mirroring the dashboard's
-# _aiProviders OLLAMA_VARIANTS), aggregates the verdicts, and uploads
-# dashboard-audit-verdict.json as an artifact named audit-<nonce>.
+# (actions-auditor.js) dispatches this run with a per-patch nonce + the
+# candidate content. The run executes three INDEPENDENT Ollama reviews
+# (security / correctness / intent — different prompts + temperatures,
+# mirroring the dashboard's _aiProviders OLLAMA_VARIANTS), aggregates the
+# verdicts, and uploads dashboard-audit-verdict.json as an artifact named
+# audit-<nonce>.
+#
+# 2027-01-02 large-file support: GitHub caps workflow_dispatch TOTAL inputs at
+# 65535 chars, so candidates bigger than ~48 KB cannot travel inline. The
+# dashboard now stages such candidates as a git blob in this repository and
+# dispatches only the blob SHA (inputs.candidate_blob). This run fetches the
+# blob back by that SHA — the blob is content-addressed, so the bytes audited
+# are exactly the staged bytes, and the verdict's candidate_sha256 binds them.
+# Large candidates are reviewed unit-by-unit (48 KB segments, or the changed
+# hunks vs the reviewed baseline for existing files) because the review model's
+# context cannot hold a whole ~500 KB file at once.
 #
 # The dashboard never holds an AI API key: Ollama runs here, in GitHub Actions,
 # using the runner's own CPU. Swap OLLAMA_MODEL below for a larger model if your
@@ -21,12 +32,16 @@ on:
         required: true
         type: string
       base_blob:
-        description: 'Baseline git blob SHA-1 (the reviewedSha the dashboard pinned)'
-        required: true
+        description: 'Baseline git blob SHA-1 (the reviewedSha the dashboard pinned); empty or "-" (the auditor new-file sentinel) for a new file'
+        required: false
         type: string
       candidate_b64:
-        description: 'Candidate file content, base64-encoded'
-        required: true
+        description: 'Candidate file content, base64-encoded (small candidates only)'
+        required: false
+        type: string
+      candidate_blob:
+        description: 'SHA-1 of the candidate staged as a git blob in this repo (large candidates; takes precedence over candidate_b64)'
+        required: false
         type: string
 
 permissions:
@@ -36,16 +51,28 @@ jobs:
   audit:
     name: audit
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     env:
       OLLAMA_MODEL: qwen2.5-coder:3b
     steps:
       - name: Decode candidate + compute candidate_sha256
         env:
           CANDIDATE_B64: ${{ inputs.candidate_b64 }}
+          CANDIDATE_BLOB: ${{ inputs.candidate_blob }}
+          GH_TOKEN: ${{ github.token }}
+          API_URL: ${{ github.api_url }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          printf '%s' "$CANDIDATE_B64" | base64 -d > /tmp/candidate
+          if [ -n "$CANDIDATE_BLOB" ]; then
+            echo "large candidate: fetching staged blob $CANDIDATE_BLOB"
+            resp=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$API_URL/repos/$REPO/git/blobs/$CANDIDATE_BLOB")
+            echo "$resp" | jq -e --arg b "$CANDIDATE_BLOB" '.sha == $b and .encoding == "base64" and (.content | type == "string")' >/dev/null
+            echo "$resp" | jq -r .content | tr -d '\n' | base64 -d > /tmp/candidate
+          else
+            printf '%s' "$CANDIDATE_B64" | base64 -d > /tmp/candidate
+          fi
+          [ -s /tmp/candidate ] || { echo 'candidate is empty'; exit 1; }
           sha256sum /tmp/candidate | awk '{print $1}' > /tmp/candidate.sha256
           echo "candidate bytes: $(wc -c < /tmp/candidate)"
 
@@ -72,13 +99,91 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
           WORKFLOW_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+          API_URL: ${{ github.api_url }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           python3 <<'PY'
-          import json, os, urllib.request, time
+          import json, os, urllib.request, time, difflib, base64
           model = os.environ["OLLAMA_MODEL"]
           with open("/tmp/candidate") as f: code = f.read()
           with open("/tmp/candidate.sha256") as f: candidate_sha256 = f.read().strip()
+
+          # ── Review units (2027-01-02 large-file support) ──
+          # The review model's context cannot hold a whole large file, so the
+          # candidate is reviewed unit-by-unit; every unit gets the full
+          # three-variant review. Units are:
+          #   * existing file (base_blob set): the CHANGED HUNKS vs the reviewed
+          #     baseline (fetched by blob SHA). Unchanged regions are exactly the
+          #     bytes the dashboard pinned as reviewed — re-auditing them adds
+          #     no signal and would never finish on a CPU runner.
+          #   * new file or a baseline-fetch failure: SEGMENTS of the candidate
+          #     (48 KB ≈ 12K tokens each, inside num_ctx=16384).
+          #   * small candidate: the whole file in one unit (unchanged legacy
+          #     behavior for everything ≤ 48 KB).
+          SEGMENT = 49152
+          def split_segments(text, size):
+              segs, start = [], 0
+              while start < len(text):
+                  end = min(start + size, len(text))
+                  if end < len(text):
+                      nl = text.rfind("\n", start, end)
+                      if nl > start: end = nl + 1
+                  segs.append(text[start:end]); start = end
+              return segs
+
+          def fetch_blob_text(blob_sha):
+              req = urllib.request.Request(
+                  os.environ["API_URL"] + "/repos/" + os.environ["REPO"] + "/git/blobs/" + blob_sha,
+                  headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                           "Accept": "application/vnd.github+json"})
+              with urllib.request.urlopen(req, timeout=120) as r:
+                  data = json.loads(r.read().decode())
+              if data.get("encoding") != "base64" or not isinstance(data.get("content"), str):
+                  raise ValueError("unexpected blob encoding")
+              return base64.b64decode("".join(data["content"].split())).decode("utf-8", "strict")
+
+          units = [("file", code)]
+          if len(code) > SEGMENT:
+              units = [("seg %d/%d" % (i + 1, len(split_segments(code, SEGMENT))), s)
+                       for i, s in enumerate(split_segments(code, SEGMENT))]
+              # 2027-01-02 (Task 142): base_blob is OPTIONAL and the auditor
+              # sends the 1-char sentinel "-" for new files (the previously
+              # deployed workflow declared base_blob required:true, and GitHub
+              # rejects an empty value for a required input with HTTP 422 —
+              # which killed every automated dispatch; see actions-auditor.js
+              # EMPTY_BASE_SENTINEL). Treat both the empty string and the
+              # sentinel as "no baseline".
+              base_blob = os.environ.get("BASE_BLOB", "").strip()
+              if base_blob == "-":
+                  base_blob = ""
+              if base_blob:
+                  try:
+                      base_text = fetch_blob_text(base_blob)
+                      hunks, current = [], []
+                      for line in difflib.unified_diff(base_text.splitlines(keepends=True),
+                                                       code.splitlines(keepends=True), n=3):
+                          if line.startswith("---") or line.startswith("+++"):
+                              continue
+                          if line.startswith("@@"):
+                              if current: hunks.append("".join(current))
+                              current = [line]
+                          else:
+                              current.append(line)
+                      if current: hunks.append("".join(current))
+                      hunk_bytes = sum(len(h.encode("utf-8")) for h in hunks)
+                      if hunks and hunk_bytes > 0 and len(hunks) <= 96 and hunk_bytes <= 3 * SEGMENT:
+                          units = [("hunk %d/%d" % (i + 1, len(hunks)), h)
+                                   for i, h in enumerate(hunks)]
+                          print("existing large file: reviewing %d diff hunks (%d bytes) instead of %d segments"
+                                % (len(hunks), hunk_bytes, len(units)))
+                      else:
+                          print("diff too large (%d hunks, %d bytes) — falling back to segment review" % (len(hunks), hunk_bytes))
+                  except Exception as e:
+                      print("baseline fetch failed (%s) — falling back to segment review" % e)
+          print("review units: %d, total %d chars" % (len(units), sum(len(t) for _, t in units)))
+
           # Three genuinely independent reviews — different system prompts + temperatures.
           # Provider names MUST match what the dashboard reports in its votes; the dashboard
           # only requires >=2 uniquely-named providers (no hard-coded list). The prompts are
@@ -116,7 +221,7 @@ jobs:
                         "did not find", "contains no", "has no", "no instances of",
                         "no occurrences of", "no issues", "nothing malicious", "nothing suspicious",
                         "no malicious", "no obfuscation", "no backdoor", "no vulnerability")
-          def reconcile(name, parsed, code):
+          def reconcile(name, parsed, text):
             if not isinstance(parsed, dict):
               return False, "FAILED to parse a JSON verdict (treating as unsafe — fail-closed)"
             safe = parsed.get("safe")
@@ -131,45 +236,52 @@ jobs:
               return True, "self-contradicting — reason asserts no issue but safe=false: %r" % (reason,)
             if not quote:
               return True, "downgraded — safe=false with no verbatim quote of the offending code"
-            if quote not in code:
-              return True, "downgraded — quote not found verbatim in the candidate code: %r" % (quote,)
+            if quote not in text:
+              return True, "downgraded — quote not found verbatim in the reviewed code: %r" % (quote,)
             return False, "concrete issue (quote verified in code): %r" % (reason,)
           providers = []
           all_safe = True
           for name, temp, system in variants:
-            prompt = ("Review the following code for your assigned concern. "
-                      "If you find NO issue, reply with exactly this JSON and nothing else: "
-                      "{\"safe\": true}. "
-                      "If you find a REAL, SPECIFIC issue, reply with exactly: "
-                      "{\"safe\": false, \"reason\": \"<one short line>\", "
-                      "\"quote\": \"<the exact characters from the code below that are the problem>\"}. "
-                      "The quote MUST be copied verbatim from the code. "
-                      "Do NOT invent issues; vague or hypothetical concerns are NOT issues — "
-                      "if you cannot point to specific offending characters, reply {\"safe\": true}. "
-                      "Output ONLY the JSON object.\n\n```\n" + code + "\n```")
-            body = json.dumps({"model": model, "prompt": prompt, "system": system,
-                               "stream": False, "options": {"temperature": temp}}).encode()
-            req = urllib.request.Request("http://localhost:11434/api/generate", data=body,
-                                         headers={"Content-Type": "application/json"})
-            parsed = None
-            text = ""
-            for attempt in range(3):
-              try:
-                with urllib.request.urlopen(req, timeout=180) as r:
-                  resp = json.loads(r.read().decode())
-                text = (resp.get("response") or "").strip()
-                s, e = text.find("{"), text.rfind("}")
-                if s >= 0 and e > s:
-                  parsed = json.loads(text[s:e+1])
-                break
-              except Exception:
-                time.sleep(3)
-            safe, detail = reconcile(name, parsed, code)
-            if not safe:
-              all_safe = False
-            label = "safe" if safe else "NOT safe"
-            raw = "" if parsed is None else f" | raw: {parsed!r}"
-            print(f"[{name}] {label} — {detail}{raw}")
+            for label, unit in units:
+              is_diff = unit.startswith("@@") or label.startswith("hunk")
+              framing = ("You are reviewing a CHANGED HUNK of a larger file, in unified-diff form: "
+                         "lines starting with '-' belong to the old reviewed version, lines starting "
+                         "with '+' are the NEW candidate code, and '@@' marks the hunk range. Audit "
+                         "the NEW ('+') lines in THIS hunk. " if is_diff else "")
+              prompt = (framing +
+                        "Review the following code for your assigned concern. "
+                        "If you find NO issue, reply with exactly this JSON and nothing else: "
+                        "{\"safe\": true}. "
+                        "If you find a REAL, SPECIFIC issue, reply with exactly: "
+                        "{\"safe\": false, \"reason\": \"<one short line>\", "
+                        "\"quote\": \"<the exact characters from the code below that are the problem>\"}. "
+                        "The quote MUST be copied verbatim from the code. "
+                        "Do NOT invent issues; vague or hypothetical concerns are NOT issues — "
+                        "if you cannot point to specific offending characters, reply {\"safe\": true}. "
+                        "Output ONLY the JSON object.\n\n```\n" + unit + "\n```")
+              body = json.dumps({"model": model, "prompt": prompt, "system": system,
+                                 "stream": False, "options": {"temperature": temp,
+                                 "num_ctx": 16384}}).encode()
+              req = urllib.request.Request("http://localhost:11434/api/generate", data=body,
+                                           headers={"Content-Type": "application/json"})
+              parsed = None
+              for attempt in range(3):
+                try:
+                  with urllib.request.urlopen(req, timeout=240) as r:
+                    resp = json.loads(r.read().decode())
+                  text = (resp.get("response") or "").strip()
+                  s, e = text.find("{"), text.rfind("}")
+                  if s >= 0 and e > s:
+                    parsed = json.loads(text[s:e+1])
+                  break
+                except Exception:
+                  time.sleep(3)
+              safe, detail = reconcile(name, parsed, unit)
+              if not safe:
+                all_safe = False
+              lab = "safe" if safe else "NOT safe"
+              raw = "" if parsed is None else f" | raw: {parsed!r}"
+              print(f"[{name}][{label}] {lab} — {detail}{raw}")
             providers.append(name)
           # Exact 11-key structure the dashboard's verdict validator expects
           # (base_blob,candidate_sha256,job,nonce,path,providers,run_attempt,run_id,safe,version,workflow_sha).
