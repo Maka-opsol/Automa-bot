@@ -1,5 +1,8 @@
 'use strict';
 const { sleep } = require('./utils-sleep');
+const { summarizeDocument } = require('./document-probe');
+const { summarizeCanvases } = require('./canvas-probe');
+const { summarizeConsoleEvents } = require('./console-probe');
 
 let _deps: Record<string, any> = {};
 function _injectDependencies(deps: Record<string, any>) { _deps = deps; }
@@ -56,6 +59,25 @@ class FlutterStabilityWaiter {
     let latestSnapshot: StabilitySnapshot | null = null;
     let captureFailureCount = 0;
     let blankSnapshotCount = 0;
+    const consoleEvents: any[] = [];
+    const onConsole = (event: any) => {
+      let level = 'other';
+      try {
+        const rawLevel = typeof event?.type === 'function' ? event.type() : event?.type;
+        level = rawLevel === 'warning' ? 'warn'
+          : ['log', 'info', 'warn', 'error', 'debug'].includes(rawLevel) ? rawLevel : 'other';
+      } catch (_e) {}
+      if (consoleEvents.length >= 200) consoleEvents.shift();
+      consoleEvents.push({ level });
+    };
+    let consoleListenerAttached = false;
+    const canDetachConsoleListener = typeof page?.off === 'function' || typeof page?.removeListener === 'function';
+    if (typeof page?.on === 'function' && canDetachConsoleListener) {
+      try {
+        page.on('console', onConsole);
+        consoleListenerAttached = true;
+      } catch (_e) {}
+    }
 
     try {
       while (Date.now() < deadline) {
@@ -99,7 +121,17 @@ class FlutterStabilityWaiter {
       }
     } catch (e: any) {
       logError('Stability wait errored', e);
+    } finally {
+      if (consoleListenerAttached) {
+        try {
+          if (typeof page?.off === 'function') page.off('console', onConsole);
+          else if (typeof page?.removeListener === 'function') page.removeListener('console', onConsole);
+        } catch (_e) {}
+      }
     }
+
+    const consoleSummary = summarizeConsoleEvents(consoleEvents);
+    log(`Stability console summary: captured=${consoleSummary.seen} levels=${JSON.stringify(consoleSummary.counts)}`, 'WARN', 'stability');
 
     const diagnostic = latestSnapshot === null
       ? (captureFailureCount > 0 ? 'snapshot-capture-failed' : 'no-snapshot')
@@ -124,6 +156,21 @@ class FlutterStabilityWaiter {
             const src = (script.getAttribute('src') || '').toLowerCase();
             return src.includes('flutter') || src.includes('canvaskit');
           }).length;
+          const canvasElements = Array.from(document.querySelectorAll('canvas')).slice(0, 20);
+          const canvasSamples = canvasElements.map((canvas: any) => {
+            const style = window.getComputedStyle(canvas);
+            const rect = canvas.getBoundingClientRect();
+            return {
+              visible: style.display !== 'none'
+                && style.visibility !== 'hidden'
+                && style.visibility !== 'collapse'
+                && Number(style.opacity) > 0
+                && rect.width > 0
+                && rect.height > 0,
+              width: canvas.width,
+              height: canvas.height,
+            };
+          });
           return {
             urlKind,
             scriptTagCount,
@@ -132,12 +179,20 @@ class FlutterStabilityWaiter {
             bodyTextLen: (document.body?.innerText || '').length,
             flutterView: !!document.querySelector('flutter-view'),
             glassPane: !!document.querySelector('flt-glass-pane'),
+            canvasCount: document.querySelectorAll('canvas').length,
+            canvasSamples,
+            height: document.body?.offsetHeight ?? 0,
+            visible: document.visibilityState === 'visible',
           };
         }),
         sleep(Math.min(this.EVAL_TIMEOUT_MS, 1000)).then(() => null),
       ]);
       if (pageContext) {
+        const documentSummary = summarizeDocument(pageContext);
+        const canvasSummary = summarizeCanvases(pageContext.canvasSamples);
         log(`Stability page context: urlKind=${pageContext.urlKind} readyState=${pageContext.readyState} scriptTags=${pageContext.scriptTagCount} flutterMarkedScripts=${pageContext.flutterMarkedScriptCount} bodyTextLen=${pageContext.bodyTextLen} flutterView=${pageContext.flutterView} glassPane=${pageContext.glassPane}`, 'WARN', 'stability');
+        log(`Stability document summary: readyState=${documentSummary.readyState} bodyText=${documentSummary.bodyTextBucket} flutterView=${documentSummary.flutterView} glassPane=${documentSummary.glassPane} canvases=${documentSummary.canvasCount} height=${documentSummary.heightBucket} visible=${documentSummary.visible}`, 'WARN', 'stability');
+        log(`Stability canvas summary: count=${canvasSummary.count} visible=${canvasSummary.visible} sized=${canvasSummary.sized} area=${canvasSummary.areaBucket} contextReady=unknown`, 'WARN', 'stability');
       } else {
         log('Stability page context unavailable within diagnostic timeout.', 'DEBUG', 'stability');
       }
