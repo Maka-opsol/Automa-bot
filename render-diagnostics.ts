@@ -26,7 +26,10 @@ export function attachRenderDiagnostics(page: any, workerId: number, log: any): 
       const name = path.slice(path.lastIndexOf('/') + 1);
       // Classification only; none of the path is ever returned or logged.
       if (/^(?:pdf(?:js|\.worker)?)(?:\.min)?\.(?:js|mjs)$/.test(name)) return 'pdf-script';
-      if (/^(?:flutter(?:_bootstrap)?|main\.dart|canvaskit)\.js$/.test(name)) return 'flutter-script';
+      // Recognize fixed Flutter asset basenames only; never emit a path.
+      if (name === 'flutter.js' || name === 'flutter_bootstrap.js' || name === 'main.dart.js' ||
+          name === 'main.dart.mjs' || name === 'canvaskit.js' || name === 'skwasm.js') return 'flutter-script';
+      if (name === 'main.dart.wasm' || name === 'canvaskit.wasm' || name === 'skwasm.wasm') return 'flutter-engine';
       return resourceType === 'script' ? 'other-script' : null;
     } catch { return resourceType === 'script' ? 'other-script' : null; }
   }
@@ -37,6 +40,12 @@ export function attachRenderDiagnostics(page: any, workerId: number, log: any): 
       if (name === 'flutter.js') return 'loader';
       if (name === 'flutter_bootstrap.js') return 'bootstrap';
       if (name === 'main.dart.js') return 'main-dart-js';
+      if (name === 'main.dart.mjs') return 'main-dart-mjs';
+      if (name === 'main.dart.wasm') return 'main-dart-wasm';
+      if (name === 'canvaskit.js') return 'canvaskit-js';
+      if (name === 'canvaskit.wasm') return 'canvaskit-wasm';
+      if (name === 'skwasm.js') return 'skwasm-js';
+      if (name === 'skwasm.wasm') return 'skwasm-wasm';
     } catch {}
     return null;
   }
@@ -124,7 +133,7 @@ export function attachRenderDiagnostics(page: any, workerId: number, log: any): 
         const label = kind(request.url(), type);
         if (!label) return;
         const status = Number(response.status());
-        const artifact = label === 'flutter-script' ? flutterArtifact(request.url()) : null;
+        const artifact = label === 'flutter-script' || label === 'flutter-engine' ? flutterArtifact(request.url()) : null;
         if (artifact) {
           const group = statusGroup(status);
           emitSummary(`flutter kind=${artifact} status=${group} result=${statusResult(status)}`);
