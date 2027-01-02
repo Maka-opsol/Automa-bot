@@ -270,9 +270,16 @@ async function testModel(model: { id: string; provider: string; endpoint: string
 
         const parsed = JSON.parse(content);
         if (parsed.currentState && parsed.actionType) {
-          _log(`Model ${model.id} passed text-only test`, 'INFO', 'evolution');
-          _evolutionMetrics.candidatesPassed++;
-          return true;
+          // 2027-01-02: a text-only PASS must NOT promote the model. This bot's
+          // pipeline is vision-first (screenshot → VLM → action); a candidate that
+          // FAILED the vision test (e.g. audio-only models such as lyria-4, or
+          // text-only models discovered without capability metadata) would make
+          // every subsequent vision call fail and trigger self-heal churn. The
+          // old code returned true here, letting non-vision models win evolution.
+          // Mark it dead for the vision pipeline instead — it stays in the DB as
+          // 'dead' so it is never re-tested or promoted.
+          _log(`Model ${model.id} passed text-only test but FAILED the vision test — rejecting for the vision-first pipeline (not promoted)`, 'WARN', 'evolution');
+          return false;
         }
         return false;
       } catch (textErr: any) {
