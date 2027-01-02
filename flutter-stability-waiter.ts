@@ -11,6 +11,74 @@ const getCONFIG: any = new Proxy({}, { get: (_, prop) => _deps.config?.[prop] })
 const log = (...args: any[]) => _deps.logger?.log?.(...args) ?? console.log(...args);
 const logError = (...args: any[]) => _deps.logger?.logError?.(...args) ?? console.error(...args);
 
+const RESOURCE_SAMPLE_LIMIT = 100;
+const RESOURCE_TOTAL_CAP = 1000;
+
+function _resourceTypeBucket(value: any): string {
+  const kind = typeof value === 'string' ? value.toLowerCase() : '';
+  if (kind === 'script') return 'script';
+  if (kind === 'style' || kind === 'css') return 'style';
+  if (kind === 'img' || kind === 'image') return 'image';
+  if (kind === 'font') return 'font';
+  if (kind === 'fetch') return 'fetch';
+  if (kind === 'xmlhttprequest') return 'xhr';
+  if (kind === 'document') return 'document';
+  return 'other';
+}
+
+function _responseStatusBucket(value: any): string {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return 'unknown';
+  if (value === 0) return 'zero';
+  const status = Math.floor(value);
+  if (status >= 200 && status < 300) return '2xx';
+  if (status >= 300 && status < 400) return '3xx';
+  if (status >= 400 && status < 500) return '4xx';
+  if (status >= 500 && status < 600) return '5xx';
+  return 'other';
+}
+
+function summarizeResourceProbe(sample: any) {
+  const source = sample && typeof sample === 'object' ? sample : {};
+  const entries = Array.isArray(source.resourceSamples)
+    ? source.resourceSamples.slice(0, RESOURCE_SAMPLE_LIMIT) : [];
+  const types: any = { script: 0, style: 0, image: 0, font: 0, fetch: 0, xhr: 0, document: 0, other: 0 };
+  const statuses: any = { '2xx': 0, '3xx': 0, '4xx': 0, '5xx': 0, zero: 0, unknown: 0, other: 0 };
+  for (const entry of entries) {
+    const item = entry && typeof entry === 'object' ? entry : {};
+    types[_resourceTypeBucket(item.initiatorType)]++;
+    statuses[_responseStatusBucket(item.responseStatus)]++;
+  }
+  const total = typeof source.resourceTotal === 'number'
+    && Number.isFinite(source.resourceTotal) && source.resourceTotal >= 0
+    ? Math.floor(source.resourceTotal) : null;
+  return {
+    total: total === null ? 'unknown' : total > RESOURCE_TOTAL_CAP ? `${RESOURCE_TOTAL_CAP}+` : total,
+    sampled: entries.length,
+    truncated: total !== null && total > entries.length,
+    navigationStatus: _responseStatusBucket(source.navigationStatus),
+    types,
+    statuses,
+  };
+}
+
+function _bucketPaintTime(value: any): number | string {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return 'unavailable';
+  return Math.min(60000, Math.round(value / 100) * 100);
+}
+
+function summarizePaintProbe(sample: any) {
+  const source = sample && typeof sample === 'object' ? sample : {};
+  const entries = Array.isArray(source.paintSamples) ? source.paintSamples.slice(0, 2) : [];
+  let firstPaintMs: number | string = 'unavailable';
+  let firstContentfulPaintMs: number | string = 'unavailable';
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object') continue;
+    if (entry.name === 'first-paint') firstPaintMs = _bucketPaintTime(entry.startTime);
+    if (entry.name === 'first-contentful-paint') firstContentfulPaintMs = _bucketPaintTime(entry.startTime);
+  }
+  return { entries: entries.length, firstPaintMs, firstContentfulPaintMs };
+}
+
 /**
  * Multi-signal Flutter UI stability waiter.
  *
@@ -55,7 +123,7 @@ class FlutterStabilityWaiter {
 
     if (!waiterRevisionLogged) {
       waiterRevisionLogged = true;
-      log('Flutter stability waiter active [waiter_rev=timeout-false-v5]', 'INFO', 'stability');
+      log('Flutter stability waiter active [waiter_rev=timeout-false-v6]', 'INFO', 'stability');
     }
     log('Waiting for Flutter UI to stabilize (multi-signal)...', 'DEBUG', 'stability');
     const deadline = Date.now() + timeout;
@@ -141,7 +209,7 @@ class FlutterStabilityWaiter {
     const diagnostic = latestSnapshot === null
       ? (captureFailureCount > 0 ? 'snapshot-capture-failed' : 'no-snapshot')
       : (latestSnapshot.domCount === 0 && latestSnapshot.semanticsCount === 0 ? 'blank-render-signals' : 'structural-instability');
-    log(`Stability timeout diagnostic: timeoutMs=${timeout} elapsedMs=${Date.now() - waitStartedAt} reason=${diagnostic} captureFailures=${captureFailureCount} blankSnapshots=${blankSnapshotCount} semantics=${latestSnapshot?.semanticsCount ?? 'none'} dom=${latestSnapshot?.domCount ?? 'none'} height=${latestSnapshot?.bodyHeight ?? 'none'} [waiter_rev=timeout-false-v5]`, 'WARN', 'stability');
+    log(`Stability timeout diagnostic: timeoutMs=${timeout} elapsedMs=${Date.now() - waitStartedAt} reason=${diagnostic} captureFailures=${captureFailureCount} blankSnapshots=${blankSnapshotCount} semantics=${latestSnapshot?.semanticsCount ?? 'none'} dom=${latestSnapshot?.domCount ?? 'none'} height=${latestSnapshot?.bodyHeight ?? 'none'} [waiter_rev=timeout-false-v6]`, 'WARN', 'stability');
 
     // Capture bounded, privacy-safe page context for blank Flutter render triage.
     try {
@@ -179,6 +247,19 @@ class FlutterStabilityWaiter {
               height: canvas.height,
             };
           });
+          const RESOURCE_SAMPLE_LIMIT = 100;
+          const resourceEntries = performance.getEntriesByType('resource') as any[];
+          const resourceSamples = resourceEntries.slice(-RESOURCE_SAMPLE_LIMIT).map((entry: any) => ({
+            initiatorType: typeof entry?.initiatorType === 'string' ? entry.initiatorType : '',
+            responseStatus: typeof entry?.responseStatus === 'number' ? entry.responseStatus : null,
+          }));
+          const navigationEntries = performance.getEntriesByType('navigation') as any[];
+          const navigationEntry = navigationEntries.length > 0 ? navigationEntries[navigationEntries.length - 1] : null;
+          const paintEntries = performance.getEntriesByType('paint') as any[];
+          const paintSamples = paintEntries
+            .filter((entry: any) => entry?.name === 'first-paint' || entry?.name === 'first-contentful-paint')
+            .slice(0, 2)
+            .map((entry: any) => ({ name: entry.name, startTime: entry.startTime }));
           return {
             urlKind,
             scriptTagCount,
@@ -189,6 +270,10 @@ class FlutterStabilityWaiter {
             glassPane: !!document.querySelector('flt-glass-pane'),
             canvasCount: document.querySelectorAll('canvas').length,
             canvasSamples,
+            resourceTotal: resourceEntries.length,
+            resourceSamples,
+            navigationStatus: typeof navigationEntry?.responseStatus === 'number' ? navigationEntry.responseStatus : null,
+            paintSamples,
             height: document.body?.offsetHeight ?? 0,
             visible: document.visibilityState === 'visible',
           };
@@ -198,14 +283,22 @@ class FlutterStabilityWaiter {
       if (pageContext) {
         const documentSummary = summarizeDocument(pageContext);
         const canvasSummary = summarizeCanvases(pageContext.canvasSamples);
-        log(`Stability page context: urlKind=${pageContext.urlKind} readyState=${pageContext.readyState} scriptTags=${pageContext.scriptTagCount} flutterMarkedScripts=${pageContext.flutterMarkedScriptCount} bodyTextLen=${pageContext.bodyTextLen} flutterView=${pageContext.flutterView} glassPane=${pageContext.glassPane} waiter_rev=timeout-false-v5`, 'WARN', 'stability');
+        const resourceSummary = summarizeResourceProbe(pageContext);
+        const paintSummary = summarizePaintProbe(pageContext);
+        log(`Stability page context: urlKind=${pageContext.urlKind} readyState=${pageContext.readyState} scriptTags=${pageContext.scriptTagCount} flutterMarkedScripts=${pageContext.flutterMarkedScriptCount} bodyTextLen=${pageContext.bodyTextLen} flutterView=${pageContext.flutterView} glassPane=${pageContext.glassPane} waiter_rev=timeout-false-v6`, 'WARN', 'stability');
         log(`Stability document summary: readyState=${documentSummary.readyState} bodyText=${documentSummary.bodyTextBucket} flutterView=${documentSummary.flutterView} glassPane=${documentSummary.glassPane} canvases=${documentSummary.canvasCount} height=${documentSummary.heightBucket} visible=${documentSummary.visible}`, 'WARN', 'stability');
         log(`Stability canvas summary: count=${canvasSummary.count} visible=${canvasSummary.visible} sized=${canvasSummary.sized} area=${canvasSummary.areaBucket} contextReady=unknown`, 'WARN', 'stability');
+        log(`Stability resource summary: available=true total=${resourceSummary.total} sampled=${resourceSummary.sampled} truncated=${resourceSummary.truncated} documentStatus=${resourceSummary.navigationStatus} types=${JSON.stringify(resourceSummary.types)} status=${JSON.stringify(resourceSummary.statuses)} [waiter_rev=timeout-false-v6]`, 'WARN', 'stability');
+        log(`Stability paint summary: entries=${paintSummary.entries} firstPaintMs=${paintSummary.firstPaintMs} firstContentfulPaintMs=${paintSummary.firstContentfulPaintMs} [waiter_rev=timeout-false-v6]`, 'WARN', 'stability');
       } else {
         log('Stability page context unavailable within diagnostic timeout.', 'DEBUG', 'stability');
+        log('Stability resource summary: available=false reason=page-context-timeout [waiter_rev=timeout-false-v6]', 'WARN', 'stability');
+        log('Stability paint summary: available=false reason=page-context-timeout [waiter_rev=timeout-false-v6]', 'WARN', 'stability');
       }
     } catch (_diagnosticError) {
       log('Stability page context capture failed; preserving timeout result.', 'DEBUG', 'stability');
+      log('Stability resource summary: available=false reason=capture-failed [waiter_rev=timeout-false-v6]', 'WARN', 'stability');
+      log('Stability paint summary: available=false reason=capture-failed [waiter_rev=timeout-false-v6]', 'WARN', 'stability');
     }
 
     log('Stability wait timed out; returning false to caller.', 'WARN', 'stability');
