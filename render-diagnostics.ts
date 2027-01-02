@@ -195,5 +195,6 @@ export function attachRenderDiagnostics(page: any, workerId: number, log: any): 
     };
     try { page.on('requestfinished', (request: any) => timing(request, 'finished')); } catch {}
     try { page.on('requestfailed', (request: any) => timing(request, 'failed')); } catch {}
+    emit('attach-setup-reached rev=render-diag-v1');
   } catch {}
 }
