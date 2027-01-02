@@ -132,13 +132,30 @@ class FlutterStabilityWaiter {
     // pages (document ERR_TIMED_OUT through a dead socks5 proxy), followed by
     // 3 blank screenshot retakes — pure waste. Bail out immediately so the
     // caller's escalation ladder (proxy rotate + context rebind) runs instead.
+    let _isChromeErrorPage = false;
     try {
       const _stabilityUrl = typeof page?.url === 'function' ? String(page.url()) : '';
-      if (_stabilityUrl.startsWith('chrome-error://')) {
-        log('Stability wait skipped: chrome-error page (navigation failed — rotate proxy + reload; nothing to stabilize)', 'WARN', 'stability');
-        return false;
-      }
+      _isChromeErrorPage = _stabilityUrl.startsWith('chrome-error://');
     } catch (_e) {}
+    if (!_isChromeErrorPage && typeof page?.evaluate === 'function') {
+      let _probeTimer: any = null;
+      try {
+        _isChromeErrorPage = (await Promise.race([
+          page.evaluate(() => {
+            try { return location.protocol === 'chrome-error:'; } catch (_e) { return false; }
+          }),
+          new Promise<boolean>(resolve => { _probeTimer = setTimeout(() => resolve(false), 500); })
+        ])) === true;
+      } catch (_e) {
+        _isChromeErrorPage = false;
+      } finally {
+        if (_probeTimer) clearTimeout(_probeTimer);
+      }
+    }
+    if (_isChromeErrorPage) {
+      log('Stability wait skipped: chrome-error page (navigation failed — rotate proxy + reload; nothing to stabilize)', 'WARN', 'stability');
+      return false;
+    }
     const deadline = Date.now() + timeout;
     let previous: StabilitySnapshot | null = null;
     let stableRun = 0;
