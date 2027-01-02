@@ -137,6 +137,17 @@ if (!isParallelMode) {
   require('./render-free-plan');
 } else {
   // Run in parallel mode
+  // BLANK-PAGE RECOVERY PATCH (2027-01-02): apply the runtime patch to
+  // ParallelCoordinator BEFORE the module is first required below (the HTTP
+  // /health handler + start() both require it). Node module caching +
+  // prototype mutation guarantee every instance — however created — sees the
+  // patched methods: chrome-error pages bail instantly instead of polling
+  // 120s + 3 blank retakes, a forced proxy rotation + context rebind fires
+  // on dead-proxy navigation failures, and stuck Flutter bundles (loaded but
+  // never mounting) rotate to a fresh network path instead of blank-
+  // screenshotting forever. Guarded: if the patch can't apply, the bot runs
+  // exactly as before.
+  try { require('./parallel-blank-page-patch'); } catch (e: any) { log(`[PARALLEL-ENTRY] Blank-page patch load failed (non-fatal): ${e?.message || e}`, 'WARN', 'parallel-entry'); }
   (async () => {
     try {
       // Start HTTP server first (for health checks)
