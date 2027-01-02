@@ -147,7 +147,7 @@ async function tryLocalVLM(
   return null;
 }
 
-async function runVisionPipeline(base64Image: string, prompt: string, { validator = null, timeoutMs = 120000, signal }: any = {}) {
+async function _runVisionPipelineInner(base64Image: string, prompt: string, { validator = null, timeoutMs = 120000, signal }: any = {}) {
   const CONFIG = getCONFIG();
   const log = getLog();
   const logError = getLogError();
@@ -385,6 +385,28 @@ async function runVisionPipeline(base64Image: string, prompt: string, { validato
   // Fallback 3: Return structured error action instead of null
   log('All vision fallbacks exhausted — returning error-wait action', 'ERROR', 'vision');
   return { result: { actionType: 'wait', currentState: 'error', reasoning: 'All vision providers and fallbacks failed', targetX: 0, targetY: 0 }, provider: 'fallback-error' };
+}
+
+// ── DIAGNOSTICS WRAPPER (2027-01-02) ─────────────────────────────────────
+// Every screenshot that enters the vision pipeline is handed to the
+// diagnostics render monitor (pixel-level blank-screen analysis), and every
+// vision outcome (including null = "the AI could not see anything") is
+// recorded with latency + provider. This is the single funnel through which
+// ALL frames pass — workers, single-cycle mode, and bootstrap calibration.
+async function runVisionPipeline(base64Image: string, prompt: string, opts: any = {}) {
+  const __t0 = Date.now();
+  let __diag: any = null;
+  try {
+    __diag = require('./diagnostics-hub');
+    if (typeof __diag.onVisionFrame === 'function') __diag.onVisionFrame(base64Image);
+  } catch { /* diagnostics must never break vision */ }
+  const __result = await _runVisionPipelineInner(base64Image, prompt, opts);
+  try {
+    if (__diag && typeof __diag.recordVisionOutcome === 'function') {
+      __diag.recordVisionOutcome(prompt, __result, Date.now() - __t0, (__result && __result.provider) || 'unknown');
+    }
+  } catch { /* ignore */ }
+  return __result;
 }
 
 module.exports = { runVisionPipeline, _injectDependencies };

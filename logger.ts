@@ -17,7 +17,7 @@ const os = require('os');
 const pino = require('pino');
 const pinoRoll = require('pino-roll');
 
-// ═══════════════════════════════════════════════════════════════
+// ═════════════════════════════════════════════════════════════════
 // BetterStack Logtail — ships logs to BetterStack via logging-betterstack.ts
 // FIX: Replaced @logtail/js SDK with direct logging-betterstack.ts usage.
 // The @logtail/js Node SDK internally echoes output to console/stdout,
@@ -329,6 +329,18 @@ function log(message: any, level = 'INFO', module = 'main') {
     if (typeof Array.isArray !== 'function' || typeof Array.from !== 'function' || typeof Array.of !== 'function') {
       try { (globalThis as any).Array = _realArray; } catch { /* best effort */ }
     }
+
+    // ── DIAGNOSTICS TAP (2027-01-02): mirror EVERY log line into the ──
+    // ── diagnostics hub event stream. This is the universal funnel through  ──
+    // ── which the diagnostics module sees every little thing the bot does —  ──
+    // ── every action, provider call, state change, self-heal decision —     ──
+    // ── without patching each caller individually.                           ──
+    try {
+      const __diag = require('./diagnostics-hub');
+      if (typeof __diag._tapLog === 'function') {
+        __diag._tapLog(safeModule, lvl, safeMessage);
+      }
+    } catch { /* diagnostics must NEVER break logging */ }
 
     // ── BUG FIX (2026-09-04): Log ring buffer for self-heal AI ──
     // Capture ALL log levels (DEBUG excluded for volume) so the AI can see the
