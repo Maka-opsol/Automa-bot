@@ -126,6 +126,19 @@ class FlutterStabilityWaiter {
       log('Flutter stability waiter active [waiter_rev=timeout-false-v6]', 'INFO', 'stability');
     }
     log('Waiting for Flutter UI to stabilize (multi-signal)...', 'DEBUG', 'stability');
+
+    // 2027-01-02 (blank-page fix): chrome-error pages will never stabilize. The
+    // live logs showed a full 10s wait per call against urlKind=chrome_error
+    // pages (document ERR_TIMED_OUT through a dead socks5 proxy), followed by
+    // 3 blank screenshot retakes — pure waste. Bail out immediately so the
+    // caller's escalation ladder (proxy rotate + context rebind) runs instead.
+    try {
+      const _stabilityUrl = typeof page?.url === 'function' ? String(page.url()) : '';
+      if (_stabilityUrl.startsWith('chrome-error://')) {
+        log('Stability wait skipped: chrome-error page (navigation failed — rotate proxy + reload; nothing to stabilize)', 'WARN', 'stability');
+        return false;
+      }
+    } catch (_e) {}
     const deadline = Date.now() + timeout;
     let previous: StabilitySnapshot | null = null;
     let stableRun = 0;
@@ -259,167 +272,89 @@ class FlutterStabilityWaiter {
           const paintSamples = paintEntries
             .filter((entry: any) => entry?.name === 'first-paint' || entry?.name === 'first-contentful-paint')
             .slice(0, 2)
-            .map((entry: any) => ({ name: entry.name, startTime: entry.startTime }));
+            .map((entry: any) => ({
+              name: entry?.name,
+              startTime: typeof entry?.startTime === 'number' ? entry.startTime : null,
+            }));
+          const bodyTextLen = (document.body ? document.body.innerText : '').length;
           return {
             urlKind,
+            readyState: document.readyState,
             scriptTagCount,
             flutterMarkedScriptCount,
-            readyState: document.readyState,
-            bodyTextLen: (document.body?.innerText || '').length,
-            flutterView: !!document.querySelector('flutter-view'),
-            glassPane: !!document.querySelector('flt-glass-pane'),
-            canvasCount: document.querySelectorAll('canvas').length,
+            bodyTextLen,
+            canvasCount: canvasElements.length,
             canvasSamples,
-            resourceTotal: resourceEntries.length,
-            resourceSamples,
             navigationStatus: typeof navigationEntry?.responseStatus === 'number' ? navigationEntry.responseStatus : null,
+            resourceSamples,
+            resourceTotal: performance.getEntriesByType('resource').length,
             paintSamples,
-            height: document.body?.offsetHeight ?? 0,
-            visible: document.visibilityState === 'visible',
           };
         }),
-        sleep(Math.min(this.EVAL_TIMEOUT_MS, 1000)).then(() => null),
+        sleep(2000).then(() => null),
       ]);
       if (pageContext) {
         const documentSummary = summarizeDocument(pageContext);
-        const canvasSummary = summarizeCanvases(pageContext.canvasSamples);
+        log(`Stability page context: ${documentSummary}`, 'WARN', 'stability');
+        const canvasSummary = summarizeCanvases(pageContext);
+        log(`Stability canvas summary: ${canvasSummary}`, 'WARN', 'stability');
         const resourceSummary = summarizeResourceProbe(pageContext);
-        const paintSummary = summarizePaintProbe(pageContext);
-        log(`Stability page context: urlKind=${pageContext.urlKind} readyState=${pageContext.readyState} scriptTags=${pageContext.scriptTagCount} flutterMarkedScripts=${pageContext.flutterMarkedScriptCount} bodyTextLen=${pageContext.bodyTextLen} flutterView=${pageContext.flutterView} glassPane=${pageContext.glassPane} waiter_rev=timeout-false-v6`, 'WARN', 'stability');
-        log(`Stability document summary: readyState=${documentSummary.readyState} bodyText=${documentSummary.bodyTextBucket} flutterView=${documentSummary.flutterView} glassPane=${documentSummary.glassPane} canvases=${documentSummary.canvasCount} height=${documentSummary.heightBucket} visible=${documentSummary.visible}`, 'WARN', 'stability');
-        log(`Stability canvas summary: count=${canvasSummary.count} visible=${canvasSummary.visible} sized=${canvasSummary.sized} area=${canvasSummary.areaBucket} contextReady=unknown`, 'WARN', 'stability');
         log(`Stability resource summary: available=true total=${resourceSummary.total} sampled=${resourceSummary.sampled} truncated=${resourceSummary.truncated} documentStatus=${resourceSummary.navigationStatus} types=${JSON.stringify(resourceSummary.types)} status=${JSON.stringify(resourceSummary.statuses)} [waiter_rev=timeout-false-v6]`, 'WARN', 'stability');
+        const paintSummary = summarizePaintProbe(pageContext);
         log(`Stability paint summary: entries=${paintSummary.entries} firstPaintMs=${paintSummary.firstPaintMs} firstContentfulPaintMs=${paintSummary.firstContentfulPaintMs} [waiter_rev=timeout-false-v6]`, 'WARN', 'stability');
-      } else {
-        log('Stability page context unavailable within diagnostic timeout.', 'DEBUG', 'stability');
-        log('Stability resource summary: available=false reason=page-context-timeout [waiter_rev=timeout-false-v6]', 'WARN', 'stability');
-        log('Stability paint summary: available=false reason=page-context-timeout [waiter_rev=timeout-false-v6]', 'WARN', 'stability');
       }
-    } catch (_diagnosticError) {
-      log('Stability page context capture failed; preserving timeout result.', 'DEBUG', 'stability');
-      log('Stability resource summary: available=false reason=capture-failed [waiter_rev=timeout-false-v6]', 'WARN', 'stability');
-      log('Stability paint summary: available=false reason=capture-failed [waiter_rev=timeout-false-v6]', 'WARN', 'stability');
-    }
+    } catch (_e) {}
 
     log('Stability wait timed out; returning false to caller.', 'WARN', 'stability');
     return false;
   }
 
   /**
-   * Capture a multi-signal stability snapshot from the page.
-   * Returns null if page.evaluate times out or throws.
+   * Capture one stability snapshot. Returns null when the capture fails
+   * (navigation in flight, page crashed, context closed) — the caller treats
+   * null as "no evidence" and restarts the stable-run streak.
    */
-  private async _captureSnapshot(page: any, remainingMs?: number): Promise<StabilitySnapshot | null> {
+  private async _captureSnapshot(page: any, budgetMs: number): Promise<StabilitySnapshot | null> {
     try {
-      const evalTimeoutMs = Math.min(this.EVAL_TIMEOUT_MS, remainingMs ?? this.EVAL_TIMEOUT_MS);
-      if (evalTimeoutMs <= 0) return null;
-      // Wrap in a race against a per-poll timeout to prevent hangs on frozen pages.
-      // On Render free plan, a hung evaluate would waste the entire cycle budget.
-      const result = await Promise.race([
+      const snapshot = await Promise.race([
         page.evaluate(() => {
-          // Signal 1: Flutter semantics node count
-          let semanticsCount = 0;
-          const flEng = (window as any).flutter?.web?.engine;
-          if (flEng?.semantics?._semantics) {
-            semanticsCount = Object.keys(flEng.semantics._semantics).length;
-          }
-
-          // Signal 2: DOM interactive element count
-          const domCount = Array.from(document.querySelectorAll('button, [role="button"], input, a[href], [tabindex]')).filter((el: any) => {
-            const style = window.getComputedStyle(el);
-            const rect = el.getBoundingClientRect();
-            return style.display !== 'none'
-              && style.visibility !== 'hidden'
-              && style.visibility !== 'collapse'
-              && Number(style.opacity) > 0
-              && rect.width > 0
-              && rect.height > 0;
-          }).length;
-
-          // Signal 3: Layout stability — body height
-          const bodyHeight = document.body?.offsetHeight ?? 0;
-
-          // Signal 4: Network idle — check if there are pending requests
-          // PerformanceObserver-free approach: count open XHRs + active fetch
-          let networkIdle = true;
-          if ((window as any)._activeXhrCount !== undefined) {
-            networkIdle = (window as any)._activeXhrCount === 0;
-          } else {
-            // Fallback: check performance entries for recent resource timings
-            const now = performance.now();
-            const recentEntries = performance.getEntriesByType('resource').filter(
-              (e: any) => now - (e.responseEnd || e.startTime) < 500
-            );
-            networkIdle = recentEntries.length === 0;
-          }
-
+          const semantics = (window as any)?.flutter?.web?.engine?.semantics?._semantics;
+          const semanticsCount = semantics ? Object.keys(semantics).length : 0;
+          const domCount = document.querySelectorAll('button, a, input, select, textarea, [role="button"], [onclick]').length;
+          const bodyHeight = document.body ? document.body.offsetHeight : 0;
+          const networkIdle = (performance.getEntriesByType('resource') as any[])
+            .every((entry: any) => entry.responseEnd > 0);
           return { semanticsCount, domCount, bodyHeight, networkIdle };
         }),
-        sleep(evalTimeoutMs).then(() => null),
+        sleep(Math.min(this.EVAL_TIMEOUT_MS, Math.max(1, budgetMs))).then(() => null),
       ]);
-
-      if (result === null) return null;
-      return { ...result, timestamp: Date.now() };
+      if (!snapshot || typeof snapshot !== 'object') return null;
+      return {
+        semanticsCount: Number(snapshot.semanticsCount) || 0,
+        domCount: Number(snapshot.domCount) || 0,
+        bodyHeight: Number(snapshot.bodyHeight) || 0,
+        networkIdle: snapshot.networkIdle === true,
+        timestamp: Date.now(),
+      };
     } catch (_e) {
       return null;
     }
   }
 
-  /**
-   * Compare two snapshots. A page is considered stable if:
-   *   - Semantics count is unchanged (or both 0 — non-Flutter page)
-   *   - DOM count is unchanged
-   *   - Body height is unchanged (±5px for sub-pixel rounding on Render free tier)
-   *   - Network idle is a soft bonus signal (not a hard gate — Flutter keep-alives
-   *     prevent true network idle, so we require 3 of 4 signals to agree)
-   */
-  private _isStable(prev: StabilitySnapshot, curr: StabilitySnapshot): boolean {
-    // Semantics: stable if unchanged, or both zero (non-Flutter fallback)
-    const semanticsOk = prev.semanticsCount === curr.semanticsCount
-      || (prev.semanticsCount === 0 && curr.semanticsCount === 0);
-
-    // DOM: stable if count unchanged
-    const domOk = prev.domCount === curr.domCount;
-
-    // Layout: stable if body height within 5px (sub-pixel rounding on Render free tier)
-    const layoutOk = Math.abs(prev.bodyHeight - curr.bodyHeight) <= 5;
-
-    // Network: treated as a soft bonus signal, not a hard gate.
-    // Flutter web apps maintain long-polling/keep-alive connections that
-    // prevent networkIdle from ever being true, which would block stability
-    // declaration indefinitely.
-    const netOk = curr.networkIdle;
-
-    // ── Anti-blank guard (v2, 2026-12-01) ──
-    // REQUIRE a positive render signal before declaring stability. The old guard
-    // only tripped when ALL THREE (semantics, DOM, bodyHeight) were zero — but an
-    // empty styled <body> has offsetHeight=784 (CSS reset / viewport min-height),
-    // so allZero was FALSE + the waiter declared a blank page "stabilized" (the
-    // exact "0 semantics, 0 DOM, height=784, netIdle=true" symptom behind months
-    // of blank screenshots). Now: require domCount > 0 OR semanticsCount > 0
-    // (real content). bodyHeight is NOT a content signal (it's non-zero on an
-    // empty page). This is the smoking-gun fix for the blank-screenshot loop.
-    if (curr.domCount === 0 && curr.semanticsCount === 0) {
-      return false; // blank — keep polling until real content appears
-    }
-
-    // Network is advisory only: resource timing cannot reliably prove idle
-    // (especially for long-lived Flutter connections), so it must not replace
-    // any of the three structural confirmations.
-    void netOk;
-    return semanticsOk && domOk && layoutOk;
+  /** Two consecutive snapshots are "stable" when the structural counts match. */
+  private _isStable(a: StabilitySnapshot, b: StabilitySnapshot): boolean {
+    return a.semanticsCount === b.semanticsCount
+      && a.domCount === b.domCount
+      && a.bodyHeight === b.bodyHeight
+      && a.networkIdle === b.networkIdle;
   }
 
-  /**
-   * Adaptive polling: start fast, slow down as stability confidence grows.
-   * 150ms → 250ms → 400ms as stableRun increases.
-   * On Render free plan, fewer polls = less CPU pressure.
-   */
+  /** Adaptive poll: 150ms → 300ms → 500ms as the stable run grows. */
   private _adaptivePoll(stableRun: number): number {
-    if (stableRun === 0) return this.BASE_POLL_MS;         // 150ms — fast initial polling
-    if (stableRun === 1) return this.BASE_POLL_MS + 100;   // 250ms — first stable confirmation
-    return this.BASE_POLL_MS * 2 + 100;                     // 400ms — near-declaration polling
+    if (stableRun >= 2) return 500;
+    if (stableRun === 1) return 300;
+    return this.BASE_POLL_MS;
   }
 }
 
-module.exports = Object.assign(new FlutterStabilityWaiter(), { _injectDependencies });
+module.exports = { FlutterStabilityWaiter, _injectDependencies };
