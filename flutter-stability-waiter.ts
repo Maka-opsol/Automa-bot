@@ -110,20 +110,24 @@ class FlutterStabilityWaiter {
     try {
       const pageContext = await Promise.race([
         page.evaluate(() => {
-          let origin = 'unavailable';
           let urlKind = 'unavailable';
           try {
             const pageUrl = new URL(location.href);
-            origin = pageUrl.origin;
             urlKind = pageUrl.protocol === 'about:' && pageUrl.pathname === 'blank' ? 'about_blank'
               : pageUrl.protocol === 'data:' ? 'data'
               : pageUrl.protocol === 'http:' ? 'http'
               : pageUrl.protocol === 'https:' ? 'https'
               : 'other';
           } catch (_e) {}
+          const scriptTagCount = document.scripts.length;
+          const flutterMarkedScriptCount = Array.from(document.scripts).filter((script: any) => {
+            const src = (script.getAttribute('src') || '').toLowerCase();
+            return src.includes('flutter') || src.includes('canvaskit');
+          }).length;
           return {
-            origin,
             urlKind,
+            scriptTagCount,
+            flutterMarkedScriptCount,
             readyState: document.readyState,
             bodyTextLen: (document.body?.innerText || '').length,
             flutterView: !!document.querySelector('flutter-view'),
@@ -133,7 +137,7 @@ class FlutterStabilityWaiter {
         sleep(Math.min(this.EVAL_TIMEOUT_MS, 1000)).then(() => null),
       ]);
       if (pageContext) {
-        log(`Stability page context: origin=${pageContext.origin} urlKind=${pageContext.urlKind} readyState=${pageContext.readyState} bodyTextLen=${pageContext.bodyTextLen} flutterView=${pageContext.flutterView} glassPane=${pageContext.glassPane}`, 'WARN', 'stability');
+        log(`Stability page context: urlKind=${pageContext.urlKind} readyState=${pageContext.readyState} scriptTags=${pageContext.scriptTagCount} flutterMarkedScripts=${pageContext.flutterMarkedScriptCount} bodyTextLen=${pageContext.bodyTextLen} flutterView=${pageContext.flutterView} glassPane=${pageContext.glassPane}`, 'WARN', 'stability');
       } else {
         log('Stability page context unavailable within diagnostic timeout.', 'DEBUG', 'stability');
       }
